@@ -18,7 +18,7 @@ mem-assert = { path = "../mem-assert" }
 # so the desktop app ships one memory binary instead of two.
 mem-corpus = { path = "../mem-corpus" }
 serde_json = { workspace = true }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # The `mem-mcp` daemon binary: blake3 derives its domain-separated identity from
 # the keyring-held wrapping key, hex decodes that key, getrandom seeds the
 # ephemeral fallback identity.
