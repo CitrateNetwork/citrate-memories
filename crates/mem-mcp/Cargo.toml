@@ -18,7 +18,7 @@ mem-assert = { path = "../mem-assert" }
 # so the desktop app ships one memory binary instead of two.
 mem-corpus = { path = "../mem-corpus" }
 serde_json = { workspace = true }
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # The `mem-mcp` daemon binary: blake3 derives its domain-separated identity from
 # the keyring-held wrapping key, hex decodes that key, getrandom seeds the
 # ephemeral fallback identity.
@@ -30,6 +30,10 @@ getrandom = { workspace = true }
 # On unix the GenericFilePath name is the same filesystem socket path as before,
 # so the on-wire transport is byte-identical to the old std UnixListener.
 interprocess = "2"
+# Windows pipe name (PBA-L7b-004): the per-install name citrate-core's client
+# connects to is a SHA-256 over the socket path and a 32-byte nonce. sha2 is
+# already in the tree (Cargo.lock).
+sha2 = "0.10"
 
 # The store key file is opened without following a link and checked for owner and mode.
 [target.'cfg(unix)'.dependencies]
