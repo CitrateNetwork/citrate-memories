@@ -34,7 +34,7 @@ sha2 = "0.10"
 # --- server stack (only compiled with the `server` feature) ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync"], optional = true }
 axum = { version = "0.7", optional = true }
-jsonwebtoken = { version = "9", optional = true }
+jsonwebtoken = { version = "10", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
