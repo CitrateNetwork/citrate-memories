@@ -259,17 +259,24 @@ where
     /// error (fail closed), never a silent fresh key.
     pub fn with_kek(mut self, kek: zeroize::Zeroizing<[u8; kek::KEK_LEN]>) -> Result<Self, StoreError> {
         self.kek = Some(kek);
+        let mut rewrapped = false;
         for (tenant, _) in self.kv.kv_iter_cf(cf::KEYS).map_err(StoreError::Backend)? {
             let tenant = String::from_utf8(tenant)
                 .map_err(|_| StoreError::Crypto("keyring tenant is not UTF-8".into()))?;
             if let Some(raw) = self.raw_keyring_entry(&tenant)? {
                 if raw.key.is_some() {
                     self.put_keyring_entry(&tenant, &raw)?;
+                    rewrapped = true;
                 } else if raw.wrapped.is_some() {
                     // Proves the KEK opens this store before anything is written with it.
                     self.keyring_entry(&tenant)?;
                 }
             }
+        }
+        if rewrapped {
+            // The clear keys just overwritten would otherwise survive in older SST files (and
+            // the WAL) until RocksDB compacts on its own.
+            self.kv.kv_purge_overwritten(cf::KEYS).map_err(StoreError::Backend)?;
         }
         Ok(self)
     }
