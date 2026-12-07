@@ -146,6 +146,26 @@ fn daemon_identity() -> Result<SigningKey, String> {
     }
 }
 
+/// L9-WP15: the keyring KEK. `CITRATE_MEM_KEK_FILE` when set; otherwise derived from the same
+/// keyring-held store key the identity comes from (domain-separated, `mem_store::kek`), so Core's
+/// existing hand-off wraps every tenant key with no change on Core's side. With neither, no KEK
+/// (dev runs; behaviour as before).
+fn store_kek() -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+    if let Some(k) = mem_store::kek::kek_from_env().map_err(|e| e.to_string())? {
+        return Ok(Some(k));
+    }
+    let file = std::env::var_os(STORE_KEY_FILE_ENV).map(std::path::PathBuf::from);
+    let inline = std::env::var(STORE_KEY_ENV).ok();
+    Ok(read_store_key(file.as_deref(), inline.as_deref())?
+        .map(|raw| mem_store::kek::kek_from_store_key(&raw)))
+}
+
+/// Open the store with the keyring KEK ([`store_kek`]).
+fn open_store(db: &str) -> Result<MemoryDagStore<MemoryNode>, String> {
+    let kek = store_kek()?;
+    MemoryDagStore::<MemoryNode>::open_rocksdb_auto_with_kek(db, kek).map_err(|e| e.to_string())
+}
+
 /// The locally-minted session grant: wildcard read+write over this user's own
 /// tenants.
 ///
@@ -269,7 +289,7 @@ fn import_corpus_main(args: &[String]) -> i32 {
         return 2;
     };
     let mut stdout = std::io::stdout();
-    let store = match MemoryDagStore::<MemoryNode>::open_rocksdb_auto(db) {
+    let store = match open_store(db) {
         Ok(s) => s,
         Err(e) => {
             let line = serde_json::json!({
@@ -342,7 +362,7 @@ fn main() {
 
     // DB first: this is the singleton lock. If another daemon is live, we exit
     // here and never touch its socket.
-    let store = match MemoryDagStore::<MemoryNode>::open_rocksdb_auto(&db) {
+    let store = match open_store(&db) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("mem-mcp: cannot open {db} (another daemon live?): {e}");

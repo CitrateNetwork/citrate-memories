@@ -13,6 +13,11 @@ pub mod kv;
 #[cfg(feature = "rocksdb")]
 pub mod rocks;
 pub mod shred;
+/// L9-WP15: the external key-encryption key for the tenant keyring.
+pub mod kek;
+/// L9-WP15: the keyring under an external KEK.
+#[cfg(test)]
+mod kek_tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -133,6 +138,9 @@ pub struct MemoryDagStore<N> {
     /// that don't know the owning tenant (see `shred` module docs for the
     /// accepted topology-visibility residual).
     encrypt_at_rest: bool,
+    /// L9-WP15: the external KEK. When set, keyring entries hold their tenant key wrapped, never
+    /// in clear ([`with_kek`](Self::with_kek)).
+    kek: Option<zeroize::Zeroizing<[u8; kek::KEK_LEN]>>,
     _node: std::marker::PhantomData<N>,
 }
 
@@ -144,6 +152,7 @@ where
         Self {
             kv,
             encrypt_at_rest: false,
+            kek: None,
             _node: std::marker::PhantomData,
         }
     }
@@ -156,6 +165,7 @@ where
         Self {
             kv,
             encrypt_at_rest: true,
+            kek: None,
             _node: std::marker::PhantomData,
         }
     }
@@ -170,12 +180,25 @@ where
     /// point read once migrated), so pre-WP-6 stores with plaintext edge/meta
     /// rows get sealed on their first post-upgrade open.
     pub fn new_auto(kv: Box<dyn KvStore>) -> Result<Self, StoreError> {
+        Self::new_auto_with_kek(kv, None)
+    }
+
+    /// [`new_auto`](Self::new_auto) with an optional external KEK (L9-WP15), applied before the
+    /// one-shot seal migration reads any tenant key, so a KEK-wrapped store opens.
+    pub fn new_auto_with_kek(
+        kv: Box<dyn KvStore>,
+        kek: Option<zeroize::Zeroizing<[u8; kek::KEK_LEN]>>,
+    ) -> Result<Self, StoreError> {
         let encrypted = !kv.kv_iter_cf(cf::KEYS).map_err(StoreError::Backend)?.is_empty();
-        let s = Self {
+        let mut s = Self {
             kv,
             encrypt_at_rest: encrypted,
+            kek: None,
             _node: std::marker::PhantomData,
         };
+        if let Some(k) = kek {
+            s = s.with_kek(k)?;
+        }
         if encrypted {
             s.migrate_seal_v2()?;
         }
@@ -210,9 +233,55 @@ where
         Self::new_auto(Box::new(kv))
     }
 
+    /// [`open_rocksdb_auto`](Self::open_rocksdb_auto), then the KEK named by
+    /// [`kek::KEK_FILE_ENV`] when it is set ([`with_kek`](Self::with_kek)).
+    #[cfg(feature = "rocksdb")]
+    pub fn open_rocksdb_auto_kek_from_env<P: AsRef<std::path::Path>>(path: P) -> Result<Self, StoreError> {
+        let kek = kek::kek_from_env()?;
+        Self::open_rocksdb_auto_with_kek(path, kek)
+    }
+
+    /// [`open_rocksdb_auto`](Self::open_rocksdb_auto) with an optional external KEK
+    /// ([`new_auto_with_kek`](Self::new_auto_with_kek)). The mem-mcp daemon opens its store
+    /// through this.
+    #[cfg(feature = "rocksdb")]
+    pub fn open_rocksdb_auto_with_kek<P: AsRef<std::path::Path>>(
+        path: P,
+        kek: Option<zeroize::Zeroizing<[u8; kek::KEK_LEN]>>,
+    ) -> Result<Self, StoreError> {
+        let kv = crate::rocks::RocksKv::open(path, ALL_CFS).map_err(StoreError::Backend)?;
+        Self::new_auto_with_kek(Box::new(kv), kek)
+    }
+
+    /// L9-WP15: use an external KEK for the tenant keyring. Every entry still in clear is
+    /// re-wrapped now (an existing store upgrades on its first open with the KEK), and from here
+    /// on every entry is written wrapped. A wrapped entry that does not open with this KEK is an
+    /// error (fail closed), never a silent fresh key.
+    pub fn with_kek(mut self, kek: zeroize::Zeroizing<[u8; kek::KEK_LEN]>) -> Result<Self, StoreError> {
+        self.kek = Some(kek);
+        for (tenant, _) in self.kv.kv_iter_cf(cf::KEYS).map_err(StoreError::Backend)? {
+            let tenant = String::from_utf8(tenant)
+                .map_err(|_| StoreError::Crypto("keyring tenant is not UTF-8".into()))?;
+            if let Some(raw) = self.raw_keyring_entry(&tenant)? {
+                if raw.key.is_some() {
+                    self.put_keyring_entry(&tenant, &raw)?;
+                } else if raw.wrapped.is_some() {
+                    // Proves the KEK opens this store before anything is written with it.
+                    self.keyring_entry(&tenant)?;
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// Whether the keyring is held under an external KEK.
+    pub fn has_kek(&self) -> bool {
+        self.kek.is_some()
+    }
+
     // ---- crypto-shred keyring (WP-1.6) ----
 
-    fn keyring_entry(&self, tenant: &str) -> Result<Option<shred::KeyringEntry>, StoreError> {
+    fn raw_keyring_entry(&self, tenant: &str) -> Result<Option<shred::KeyringEntry>, StoreError> {
         match self.kv.kv_get(cf::KEYS, tenant.as_bytes()).map_err(StoreError::Backend)? {
             None => Ok(None),
             Some(bytes) => Ok(Some(
@@ -221,8 +290,37 @@ where
         }
     }
 
+    /// The tenant's entry with its key in clear (in memory only): a wrapped key is unwrapped with
+    /// the KEK, and a wrapped key with no KEK set is an error.
+    fn keyring_entry(&self, tenant: &str) -> Result<Option<shred::KeyringEntry>, StoreError> {
+        let Some(mut e) = self.raw_keyring_entry(tenant)? else {
+            return Ok(None);
+        };
+        if let Some(w) = e.wrapped.take() {
+            let kek = self.kek.as_ref().ok_or_else(|| {
+                StoreError::Crypto(format!(
+                    "the keyring is wrapped under an external KEK; set {}",
+                    kek::KEK_FILE_ENV
+                ))
+            })?;
+            let key = kek::unwrap(kek, tenant, e.gen, &w)?;
+            e.key = Some(hex::encode(&key[..]));
+        }
+        Ok(Some(e))
+    }
+
+    /// Write an entry: wrapped under the KEK when one is set (never in clear), as is otherwise.
     fn put_keyring_entry(&self, tenant: &str, entry: &shred::KeyringEntry) -> Result<(), StoreError> {
-        let bytes = serde_json::to_vec(entry).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let stored = match (&self.kek, &entry.key) {
+            (Some(kek), Some(key_hex)) => {
+                let key = zeroize::Zeroizing::new(
+                    hex::decode(key_hex).map_err(|e| StoreError::Crypto(format!("keyring hex: {e}")))?,
+                );
+                shred::KeyringEntry { gen: entry.gen, key: None, wrapped: Some(kek::wrap(kek, tenant, entry.gen, &key)?) }
+            }
+            _ => shred::KeyringEntry { gen: entry.gen, key: entry.key.clone(), wrapped: None },
+        };
+        let bytes = serde_json::to_vec(&stored).map_err(|e| StoreError::Serde(e.to_string()))?;
         self.kv.kv_put(cf::KEYS, tenant.as_bytes(), &bytes).map_err(StoreError::Backend)
     }
 
@@ -238,7 +336,7 @@ where
         }
         // Absent or shredded: mint the next generation with fresh key material.
         let key = shred::generate_key()?;
-        let entry = shred::KeyringEntry { gen: gen + 1, key: Some(hex::encode(key)) };
+        let entry = shred::KeyringEntry { gen: gen + 1, key: Some(hex::encode(key)), wrapped: None };
         self.put_keyring_entry(tenant, &entry)?;
         Ok((gen + 1, key))
     }
@@ -255,7 +353,7 @@ where
             None => Ok(false),
             Some(e) => {
                 let existed = e.key.is_some();
-                self.put_keyring_entry(tenant, &shred::KeyringEntry { gen: e.gen, key: None })?;
+                self.put_keyring_entry(tenant, &shred::KeyringEntry { gen: e.gen, key: None, wrapped: None })?;
                 Ok(existed)
             }
         }
@@ -856,7 +954,7 @@ mod tests {
         TrustTier, SCHEMA_VERSION,
     };
 
-    fn node(content: &str) -> MemoryNode {
+    pub(super) fn node(content: &str) -> MemoryNode {
         MemoryNode {
             schema_version: SCHEMA_VERSION,
             plane: Plane::Derived,
