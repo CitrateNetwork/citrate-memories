@@ -148,7 +148,10 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let mut p = std::env::temp_dir();
-        p.push(format!("memstore-rocks-{tag}-{}-{nanos}", std::process::id()));
+        p.push(format!(
+            "memstore-rocks-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         p
     }
 
@@ -171,7 +174,10 @@ mod tests {
         }
         {
             let kv = RocksKv::open(&dir, &["cf"]).expect("reopen");
-            assert_eq!(kv.kv_get("cf", b"durable").expect("get"), Some(b"yes".to_vec()));
+            assert_eq!(
+                kv.kv_get("cf", b"durable").expect("get"),
+                Some(b"yes".to_vec())
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -191,8 +197,14 @@ mod tests {
         }
         // The checkpoint opens on its own and carries the data.
         let restored = RocksKv::open(&dest, &["cf"]).expect("open checkpoint");
-        assert_eq!(restored.kv_get("cf", b"k1").expect("get"), Some(b"v1".to_vec()));
-        assert_eq!(restored.kv_get("cf", b"k2").expect("get"), Some(b"v2".to_vec()));
+        assert_eq!(
+            restored.kv_get("cf", b"k1").expect("get"),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            restored.kv_get("cf", b"k2").expect("get"),
+            Some(b"v2".to_vec())
+        );
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dest);
     }
@@ -210,8 +222,12 @@ mod tests {
             kv.kv_checkpoint(&dest).expect("checkpoint");
         }
         std::fs::remove_dir_all(&src).expect("nuke the source");
-        let restored = RocksKv::open(&dest, &["cf"]).expect("checkpoint still opens after source is gone");
-        assert_eq!(restored.kv_get("cf", b"survivor").expect("get"), Some(b"present".to_vec()));
+        let restored =
+            RocksKv::open(&dest, &["cf"]).expect("checkpoint still opens after source is gone");
+        assert_eq!(
+            restored.kv_get("cf", b"survivor").expect("get"),
+            Some(b"present".to_vec())
+        );
         let _ = std::fs::remove_dir_all(&dest);
     }
 
@@ -263,7 +279,11 @@ mod tests {
             let kv = RocksKv::open(&dir, ALL_CFS).expect("reopen");
             let s = MemoryDagStore::<MemoryNode>::new_auto_with_kek(
                 Box::new(kv),
-                Some(zeroize::Zeroizing::new([7u8; 32])),
+                Some(zeroize::Zeroizing::new({
+                    let mut k = [0u8; 32];
+                    getrandom::getrandom(&mut k).expect("os rng");
+                    k
+                })),
             )
             .expect("open with kek");
             assert!(s.has_kek());

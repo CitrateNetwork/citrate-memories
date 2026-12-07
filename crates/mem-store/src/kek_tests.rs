@@ -34,8 +34,22 @@ impl KvStore for SharedKv {
     }
 }
 
-fn kek(b: u8) -> zeroize::Zeroizing<[u8; kek::KEK_LEN]> {
-    zeroize::Zeroizing::new([b; kek::KEK_LEN])
+/// A fresh random key (never a constant: test keys are generated at run time).
+fn rand32() -> [u8; 32] {
+    let mut k = [0u8; 32];
+    getrandom::getrandom(&mut k).expect("os rng");
+    k
+}
+
+thread_local! {
+    /// One random KEK per label for the test thread, so `kek(7)` is the same key within a test
+    /// and `kek(8)` a different one, without any constant key in the source.
+    static KEKS: std::cell::RefCell<std::collections::HashMap<u8, [u8; 32]>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn kek(label: u8) -> zeroize::Zeroizing<[u8; kek::KEK_LEN]> {
+    zeroize::Zeroizing::new(KEKS.with(|m| *m.borrow_mut().entry(label).or_insert_with(rand32)))
 }
 
 fn node(tenant: &str, content: &str) -> MemoryNode {
@@ -106,11 +120,12 @@ fn a_copy_of_the_store_without_the_kek_reads_nothing_and_a_wrong_kek_is_refused(
 
 #[test]
 fn a_wrapped_key_moved_to_another_tenant_does_not_open() {
-    let w = kek::wrap(&[7; 32], "r1", 1, &[9; 32]).unwrap();
-    assert!(kek::unwrap(&[7; 32], "r1", 1, &w).is_ok());
-    assert!(kek::unwrap(&[7; 32], "r2", 1, &w).is_err());
-    assert!(kek::unwrap(&[7; 32], "r1", 2, &w).is_err());
-    assert!(kek::unwrap(&[8; 32], "r1", 1, &w).is_err());
+    let (k, other, tenant_key) = (rand32(), rand32(), rand32());
+    let w = kek::wrap(&k, "r1", 1, &tenant_key).unwrap();
+    assert_eq!(&kek::unwrap(&k, "r1", 1, &w).unwrap()[..], &tenant_key[..]);
+    assert!(kek::unwrap(&k, "r2", 1, &w).is_err());
+    assert!(kek::unwrap(&k, "r1", 2, &w).is_err());
+    assert!(kek::unwrap(&other, "r1", 1, &w).is_err());
 }
 
 #[test]
@@ -133,14 +148,15 @@ fn the_kek_file_must_be_owner_only_hex_of_32_bytes() {
     let dir = std::env::temp_dir().join(format!("mem-kek-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("kek");
-    std::fs::write(&p, hex::encode([5u8; 32])).unwrap();
+    let want = rand32();
+    std::fs::write(&p, hex::encode(want)).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
         kek::kek_from_file(&p).is_err(),
         "group/other readable is refused"
     );
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(*kek::kek_from_file(&p).unwrap(), [5u8; 32]);
+    assert_eq!(*kek::kek_from_file(&p).unwrap(), want);
     std::fs::write(&p, "abcd").unwrap();
     assert!(kek::kek_from_file(&p).is_err(), "wrong length is refused");
     let _ = std::fs::remove_dir_all(&dir);
@@ -148,12 +164,13 @@ fn the_kek_file_must_be_owner_only_hex_of_32_bytes() {
 
 #[test]
 fn the_kek_from_the_store_key_is_stable_domain_separated_and_key_dependent() {
-    let a = kek::kek_from_store_key(&[0xab; 32]);
+    let (store_key, other) = (rand32(), rand32());
+    let a = kek::kek_from_store_key(&store_key);
     assert_eq!(
         *a,
-        *kek::kek_from_store_key(&[0xab; 32]),
+        *kek::kek_from_store_key(&store_key),
         "stable across restarts"
     );
-    assert_ne!(*a, *kek::kek_from_store_key(&[0xac; 32]));
-    assert_ne!(&a[..], &[0xab; 32][..], "never the store key itself");
+    assert_ne!(*a, *kek::kek_from_store_key(&other));
+    assert_ne!(&a[..], &store_key[..], "never the store key itself");
 }
