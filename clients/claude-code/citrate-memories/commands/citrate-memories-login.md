@@ -25,9 +25,15 @@ Do this:
    `/mcp` → reconnect).
 
 Notes:
-- Access follows the user's **email/identity**, not a key. If sign-in works but
-  memory calls return `no membership in org` (403), the user's email is not on
-  the team allowlist yet — an operator adds it (see `docs/TEAM_ACCESS.md`).
-- The login needs a local browser. On a headless/server host (e.g. an agent
-  running remotely) this browser flow does not apply — see the device-code note
-  in `docs/TEAM_ACCESS.md`.
+- Access follows the user's **email/identity**, not a key. Every verified
+  `@citrate.ai` email can read all repos. If sign-in works but memory calls
+  return `no membership in org` (403), the user signed in with an account that is
+  not a verified `@citrate.ai` email and is not on the team allowlist (see
+  `docs/TEAM_ACCESS.md`, or https://memrizz.citrate.ai/connect to check access).
+- The login needs a local browser. On a headless/server host (no browser, SSH,
+  container), run the device-code sign-in instead and relay the link and code it
+  prints to the user:
+
+  ```bash
+  python3 "${CLAUDE_PLUGIN_ROOT}/mcp-connector.py" login --device
+  ```

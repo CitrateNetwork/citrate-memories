@@ -172,3 +172,15 @@ jobs:
         run: |
           python3 scripts/check_hic_terminology.py --self-test
           python3 scripts/check_hic_terminology.py
+
+  connector-tests:
+    name: MCP connector (device flow + plugin copy parity)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: python3 unittest (stdlib only)
+        run: python3 scripts/test_mcp_connector.py

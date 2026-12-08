@@ -1,8 +1,9 @@
 ---
 title: Citrate Memories — Team Access (entitlement, allowlist, agent setup)
 created: 2026-09-28
-branch: main
-author: Larry Klosowski (with Claude Opus 4.8)
+updated: 2026-12-08
+branch: feat/connect-portal
+author: Larry Klosowski (with Claude Opus 4.8; 2026-12-08 update with Claude Opus 5.5)
 status: active
 ---
 
@@ -20,15 +21,51 @@ There are two layers, and both are keyed off the same login:
 2. **Authorization (this gateway)** — who is a member of the `citrate-federation`
    org and what they may read/write. This is the **team allowlist** below.
 
+## Every Citrate employee: the `@citrate.ai` domain rule
+
+Owner decision (2026-12-08): **every verified `@citrate.ai` email gets read access
+to all repos**, with no per-person step. The live allowlist carries one top-level
+`domains` rule next to `members`:
+
+```json
+{
+  "members": [ ... ],
+  "domains": [
+    {
+      "domain": "citrate.ai",
+      "role": "ReadOnly",
+      "scopes": [ { "resource_id": "*", "can_read": true } ]
+    }
+  ]
+}
+```
+
+How it matches (gateway side, `crates/mem-gateway/src/allowlist.rs`):
+
+- Only a **verified** email counts (`email_verified: true` in the id_token). An
+  employee who has not confirmed their email code yet is not matched.
+- The domain is the part after the email's **last** `@` and must equal the rule
+  **exactly** (case-insensitive): `citrate.ai` never matches `x.citrate.ai`,
+  `evilcitrate.ai`, or `citrate.ai.evil.example`.
+- A named `members` entry always wins over a domain rule, so an individual can be
+  given more (for example `can_write` on a repo, or `OrgOwner`) or less than the
+  domain default.
+- Like every allowlist grant, it provisions on first authenticated request and
+  then lives in `control.json`.
+
+Employees onboard themselves at **https://memrizz.citrate.ai/connect** (see
+"How a teammate connects" below).
+
 ## Granting a teammate (the one thing an operator does)
 
-Edit the live allowlist on the gateway host:
+Anyone outside the domain rule (a contractor, a partner, a non-`@citrate.ai`
+login) still needs a named entry. Edit the live allowlist on the gateway host:
 
 ```
 $MEM_TEAM_ALLOWLIST        # production: /var/lib/memrizz/team-allowlist.json  (0600, NOT in git)
 ```
 
-Add an entry (schema in [`deploy/team-allowlist.example.json`](../deploy/team-allowlist.example.json)):
+Add an entry to `members` (schema in [`deploy/team-allowlist.example.json`](../deploy/team-allowlist.example.json)):
 
 ```json
 {
@@ -82,7 +119,12 @@ on their next login.
 
 ## How a teammate connects
 
-Point them at [`clients/README.md`](../clients/README.md) and let them pick:
+Send them to **https://memrizz.citrate.ai/connect**. The portal signs them in
+with their Citrate account, checks with the gateway whether they have access (and
+explains why not, if they don't), and gives copy-paste setup for Claude Code,
+Claude Desktop, Codex, Cursor, VS Code / Copilot, any MCP client, and headless
+servers, plus a "tell your agent" prompt. The same paths are in
+[`clients/README.md`](../clients/README.md):
 
 - **Browser (no install)** — https://memrizz.citrate.ai. Best for non-technical
   use. [`clients/browser/README.md`](../clients/browser/README.md)
@@ -122,13 +164,51 @@ They never touch a terminal. Either:
   fail-closed and audited to the gateway audit chain.
 - **Env** (systemd `mem-gateway.service`): `MEM_TEAM_ALLOWLIST` points at the live
   allowlist; unset ⇒ JIT off (unknown subs 403 as before).
+- **Portal access check** (`webapp/src/app/api/connect/status/route.ts`): the
+  `/connect` page asks the BFF, which verifies the session cookie (sub, `email`,
+  `email_verified`) and then calls `GET /api/orgs/citrate-federation/health` on
+  the gateway with the person's own bearer. That read runs the same membership
+  gate (and JIT provisioning) as every agent call, so a first-time employee is
+  provisioned by the check itself. 200 means access; 403 `no membership in org`
+  means no grant; any other 403 means a repo-scoped member.
 
-## Server-side / headless agents (e.g. Hermes) — planned
+## Server-side / headless agents (e.g. Hermes): device-code sign-in
 
-The browser loopback login needs a local browser, so it does not fit an agent
-running on a remote host with no access to the user's browser. The planned path
-is an **RFC 8628 device-code flow** added to `citrate-identity`: the agent shows
-"visit citrate.ai/device and enter code WXYZ," the user approves on their phone,
-the agent polls for the token. Until that lands, a headless agent uses an
-operator-issued connect token (the existing `/connect/token` path) as an interim.
-This is tracked as a fast-follow.
+The browser loopback login needs a local browser, so it does not fit an agent on
+a remote host, in a container, or behind SSH. For those, the connector has an
+**RFC 8628 device authorization grant**:
+
+```bash
+mkdir -p ~/.citrate
+curl -fsSL https://mem-gateway.citrate.ai/connector.py -o ~/.citrate/mcp-connector.py
+python3 ~/.citrate/mcp-connector.py login --device
+```
+
+It prints a link (`https://auth.citrate.ai/device`) and a short code. The person
+opens the link on any device, enters the code, and signs in with their
+`@citrate.ai` account; the connector polls until they finish and then stores the
+same `~/.citrate/memories-auth.json` (0600) as the browser login, with the same
+refresh behavior. Run the agent as the same OS user that ran the login.
+
+How it works:
+
+- The device endpoint is read from discovery
+  (`device_authorization_endpoint` in `https://auth.citrate.ai/.well-known/openid-configuration`),
+  never hardcoded; the connector refuses cleanly if discovery does not advertise
+  it or does not list `urn:ietf:params:oauth:grant-type:device_code` in
+  `grant_types_supported`.
+- Same public `memrizz` client and scope (`openid profile wallet offline_access`)
+  as the loopback login, so the id_token audience and the gateway's verification
+  are unchanged.
+- Polling follows the RFC: the server's `interval` (default 5 s),
+  `authorization_pending` keeps waiting, `slow_down` adds 5 s for every later
+  poll, `access_denied` and `expired_token` stop with a clear message, and the
+  code's `expires_in` bounds the loop. A transient network error backs off and
+  retries within that deadline.
+- Verified 2026-12-08 against production: discovery advertises the grant, and a
+  device authorization request for `client_id=memrizz` returns a `user_code`
+  with `verification_uri` `https://auth.citrate.ai/device`; polling returns
+  `authorization_pending` until the user approves.
+
+The operator-issued connect token (`/connect/token`) remains available for
+service accounts with no human to approve a code.

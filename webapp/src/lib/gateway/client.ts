@@ -143,6 +143,13 @@ export const gateway = {
   /** Create a new Org (initializes its isolated store + binds the caller as Owner). */
   createOrg: (c: GatewayCaller, body: { name: string; id?: string }) =>
     gatewayPost<{ id: string; name: string; status: string; store_path: string; owner: string }>("/api/orgs", c, body),
+  /**
+   * Org-scoped liveness: the cheapest gated read (`*` read on the Org). It runs
+   * the gateway's full membership gate, including just-in-time provisioning from
+   * the team allowlist, so it doubles as "does this caller have access?".
+   */
+  orgHealth: (c: GatewayCaller, org: string) =>
+    gatewayGet<{ ok: boolean; org: string }>(`/api/orgs/${enc(org)}/health`, c),
   listTenants: (c: GatewayCaller, org: string) =>
     gatewayGet<{ tenants: string[] }>(`/api/orgs/${enc(org)}/tenants`, c),
   layout: (c: GatewayCaller, org: string) =>

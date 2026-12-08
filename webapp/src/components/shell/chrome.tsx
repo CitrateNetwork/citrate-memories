@@ -6,6 +6,7 @@
  * styles it pixel-for-pixel. Behaviour/state is lifted into AppShell.
  */
 import { useState } from "react";
+import Link from "next/link";
 import { MIcon, type IconName } from "@/components/icons";
 import { useAuth } from "@/lib/auth/client";
 import {
@@ -147,6 +148,14 @@ export function TopBar({
         <span className="mdot" />{model}
         <span style={{ color: "var(--ondark-3)" }}><MIcon name="chevdown" size={13} /></span>
       </div>
+      <Link
+        className="tb-btn"
+        href="/connect"
+        style={{ width: "auto", padding: "0 11px", gap: 6, fontSize: 12, fontWeight: 600, textDecoration: "none" }}
+        title="Connect your agent (Claude, Codex, Cursor, VS Code, any MCP client)"
+      >
+        <MIcon name="link" size={14} /> Connect agent
+      </Link>
       <button className="tb-btn" style={{ position: "relative" }} title="Notifications" onClick={() => setNotif((v) => !v)}>
         <MIcon name="bell" size={16} /><span className="tb-badge" />
       </button>
