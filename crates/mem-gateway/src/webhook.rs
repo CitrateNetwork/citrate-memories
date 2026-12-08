@@ -110,8 +110,16 @@ pub fn parse_push_event(body: &[u8]) -> Option<PushEvent> {
     let git_ref = v.get("ref")?.as_str()?.to_string();
     // `after` is present on push events; default to empty rather than failing so a
     // branch-delete (all-zero after) still parses and is handled downstream.
-    let after = v.get("after").and_then(|a| a.as_str()).unwrap_or("").to_string();
-    Some(PushEvent { repo, git_ref, after })
+    let after = v
+        .get("after")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(PushEvent {
+        repo,
+        git_ref,
+        after,
+    })
 }
 
 #[cfg(test)]
@@ -159,7 +167,10 @@ mod tests {
 
     #[test]
     fn allowlist_accepts_only_the_org_and_safe_names() {
-        assert_eq!(allowed_repo("CitrateNetwork/citrate-identity").as_deref(), Some("citrate-identity"));
+        assert_eq!(
+            allowed_repo("CitrateNetwork/citrate-identity").as_deref(),
+            Some("citrate-identity")
+        );
         assert_eq!(allowed_repo("evilcorp/citrate-identity"), None);
         assert_eq!(allowed_repo("CitrateNetwork/../etc/passwd"), None);
         assert_eq!(allowed_repo("CitrateNetwork/a;rm -rf"), None);
@@ -179,9 +190,13 @@ mod tests {
 
     #[test]
     fn rejects_foreign_owner_and_malformed() {
-        assert!(parse_push_event(br#"{"ref":"refs/heads/main","repository":{"full_name":"evil/x"}}"#).is_none());
+        assert!(parse_push_event(
+            br#"{"ref":"refs/heads/main","repository":{"full_name":"evil/x"}}"#
+        )
+        .is_none());
         assert!(parse_push_event(b"not json").is_none());
         assert!(parse_push_event(br#"{"ref":"refs/heads/main"}"#).is_none()); // no repository
-        assert!(parse_push_event(br#"{"repository":{"full_name":"CitrateNetwork/x"}}"#).is_none()); // no ref
+        assert!(parse_push_event(br#"{"repository":{"full_name":"CitrateNetwork/x"}}"#).is_none());
+        // no ref
     }
 }
