@@ -12,6 +12,13 @@
 //! (the caller keeps its existing 403). Only a *verified* email is trusted
 //! (`email_verified == true`) — an unverified email never grants access. Matching
 //! is case-insensitive for email and lowercased for wallet addresses.
+//!
+//! **Domain rules.** An operator can also grant everyone at an email domain (for
+//! example every verified `@citrate.ai` address) with one `domains` entry. A named
+//! `members` entry always wins over a domain rule, so a person can be given more
+//! (or less) than their domain default. The domain must equal the part after the
+//! email's last `@` exactly: `citrate.ai` never matches `x.citrate.ai` or
+//! `citrate.ai.evil.example`, and the same verified-email gate applies.
 
 use serde::Deserialize;
 use std::path::Path;
@@ -40,11 +47,40 @@ pub struct AllowEntry {
     pub scopes: Vec<Scope>,
 }
 
-/// The parsed team allowlist. The wire format is `{ "members": [ AllowEntry... ] }`.
+/// A whole-domain grant: every VERIFIED email at `domain` is provisioned at
+/// `role`/`scopes` unless a named `members` entry matches them first.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DomainEntry {
+    /// Email domain to match exactly, e.g. `citrate.ai` (a leading `@` is ignored).
+    pub domain: String,
+    pub role: Role,
+    #[serde(default)]
+    pub scopes: Vec<Scope>,
+}
+
+/// The parsed team allowlist. The wire format is
+/// `{ "members": [ AllowEntry... ], "domains": [ DomainEntry... ] }`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TeamAllowlist {
     #[serde(default)]
     pub members: Vec<AllowEntry>,
+    #[serde(default)]
+    pub domains: Vec<DomainEntry>,
+}
+
+/// Where a grant came from, for the provisioning log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantSource {
+    Member,
+    Domain,
+}
+
+/// The role and scopes to provision, resolved from the allowlist.
+#[derive(Debug, Clone)]
+pub struct Grant {
+    pub role: Role,
+    pub scopes: Vec<Scope>,
+    pub source: GrantSource,
 }
 
 impl TeamAllowlist {
@@ -97,6 +133,44 @@ impl TeamAllowlist {
             let email_hit = matches!((&want_email, &m_email), (Some(a), Some(b)) if a == b);
             let wallet_hit = matches!((&want_wallet, &m_wallet), (Some(a), Some(b)) if a == b);
             email_hit || wallet_hit
+        })
+    }
+
+    /// Match a VERIFIED email against the `domains` rules. The domain is the part
+    /// after the email's last `@` and must equal a rule's domain exactly.
+    pub fn match_domain(&self, email: Option<&str>, email_verified: bool) -> Option<&DomainEntry> {
+        if !email_verified {
+            return None;
+        }
+        let email = norm(email?);
+        let (local, domain) = email.rsplit_once('@')?;
+        if local.is_empty() || domain.is_empty() {
+            return None;
+        }
+        self.domains
+            .iter()
+            .find(|d| norm(d.domain.trim_start_matches('@')) == domain)
+    }
+
+    /// Resolve the grant for an identity: a named member entry first, then a
+    /// domain rule. `None` means the identity is not allowlisted.
+    pub fn grant_for(
+        &self,
+        email: Option<&str>,
+        email_verified: bool,
+        wallet: Option<&str>,
+    ) -> Option<Grant> {
+        if let Some(m) = self.match_identity(email, email_verified, wallet) {
+            return Some(Grant {
+                role: m.role,
+                scopes: m.scopes.clone(),
+                source: GrantSource::Member,
+            });
+        }
+        self.match_domain(email, email_verified).map(|d| Grant {
+            role: d.role,
+            scopes: d.scopes.clone(),
+            source: GrantSource::Domain,
         })
     }
 }
@@ -162,6 +236,85 @@ mod tests {
         assert!(a.match_identity(None, false, None).is_none());
         assert!(a
             .match_identity(Some("stranger@example.com"), true, Some("0xdead"))
+            .is_none());
+    }
+
+    fn domain_fixture() -> TeamAllowlist {
+        TeamAllowlist::from_json(
+            r#"{
+              "members": [
+                { "email": "owner@citrate.ai", "role": "OrgOwner" }
+              ],
+              "domains": [
+                { "domain": "@Citrate.AI", "role": "ReadOnly",
+                  "scopes": [ { "resource_id": "*", "can_read": true } ] }
+              ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn verified_domain_email_gets_domain_grant() {
+        let a = domain_fixture();
+        let g = a
+            .grant_for(Some("New.Hire@CITRATE.ai"), true, None)
+            .expect("domain match");
+        assert_eq!(g.role, Role::ReadOnly);
+        assert_eq!(g.source, GrantSource::Domain);
+        assert_eq!(g.scopes.len(), 1);
+    }
+
+    #[test]
+    fn unverified_domain_email_never_matches() {
+        let a = domain_fixture();
+        assert!(a
+            .grant_for(Some("new.hire@citrate.ai"), false, None)
+            .is_none());
+    }
+
+    #[test]
+    fn named_member_wins_over_domain_rule() {
+        let a = domain_fixture();
+        let g = a
+            .grant_for(Some("owner@citrate.ai"), true, None)
+            .expect("member match");
+        assert_eq!(g.role, Role::OrgOwner);
+        assert_eq!(g.source, GrantSource::Member);
+    }
+
+    #[test]
+    fn domain_match_is_exact_not_suffix_or_prefix() {
+        let a = domain_fixture();
+        for email in [
+            "x@eng.citrate.ai",
+            "x@citrate.ai.evil.example",
+            "x@notcitrate.ai",
+            "citrate.ai@evil.example",
+            "@citrate.ai",
+            "citrate.ai",
+        ] {
+            assert!(
+                a.grant_for(Some(email), true, None).is_none(),
+                "{email} must not match"
+            );
+        }
+    }
+
+    #[test]
+    fn domain_uses_last_at_sign() {
+        let a = domain_fixture();
+        assert!(a
+            .grant_for(Some("a@citrate.ai@evil.example"), true, None)
+            .is_none());
+    }
+
+    #[test]
+    fn members_only_file_still_parses() {
+        let a = fixture();
+        assert!(a.domains.is_empty());
+        assert!(a
+            .grant_for(Some("someone@citrate.ai"), true, None)
             .is_none());
     }
 
