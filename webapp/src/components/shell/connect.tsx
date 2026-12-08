@@ -9,6 +9,7 @@
  * honestly in the Connected-clients panel.
  */
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { MIcon } from "@/components/icons";
 
 interface Conn { endpoint: string; token: string; ttlMinutes: number; tenants: string[] }
@@ -109,6 +110,18 @@ export function ConnectPage({ org, onToast }: { org: string; onToast: (m: string
           <span className="eyebrow">Bring your own model · MCP over Streamable-HTTP</span>
           <h1>Connect a model</h1>
           <p>Point any MCP client — Claude, Cursor, a local model — at your personal, scoped endpoint. It can only touch what your capability grant allows, and every call is written to the audit chain under your name. The model never touches the raw store.</p>
+        </div>
+
+        <div className="cn-card" style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 18 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <h3>Connecting your own agent for everyday use?</h3>
+            <p className="sub" style={{ margin: 0 }}>
+              Use the connect guide instead: sign in once with your @citrate.ai account and your agent stays connected, with no token to rotate. Step-by-step setup for Claude Code, Claude Desktop, Codex, Cursor, VS Code, and headless servers.
+            </p>
+          </div>
+          <Link className="btn-primary-lg" href="/connect" style={{ display: "inline-flex", alignItems: "center", textDecoration: "none", flex: "none" }}>
+            Open the connect guide
+          </Link>
         </div>
 
         {state === "loading" ? (

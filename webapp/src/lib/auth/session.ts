@@ -51,6 +51,17 @@ let warnedMockDisabled = false;
 
 const claimSub = () =>
   process.env.AUTH_CLAIM_SUB || process.env.NEXT_PUBLIC_AUTH_CLAIM_SUB || "sub";
+/**
+ * The email + email_verified claims, normalized. `email_verified` counts only
+ * when the authority asserts it as boolean `true` (or the string "true" some
+ * issuers emit); anything else is unverified. Exported for unit testing.
+ */
+export function emailClaims(claims: Record<string, unknown>): { email?: string; emailVerified: boolean } {
+  const email = typeof claims.email === "string" && claims.email ? claims.email : undefined;
+  const v = claims.email_verified;
+  return { email, emailVerified: Boolean(email) && (v === true || v === "true") };
+}
+
 const claimWallet = () =>
   process.env.AUTH_CLAIM_WALLET ||
   process.env.NEXT_PUBLIC_AUTH_CLAIM_WALLET ||
@@ -123,7 +134,7 @@ async function verifyOidc(req: Request): Promise<AuthSession> {
     const sub = payload[claimSub()] as string | undefined;
     const walletAddress = (payload[claimWallet()] as string | undefined)?.toLowerCase();
     const claims = payload as Record<string, unknown>;
-    return { required: true, authenticated: Boolean(sub), sub, walletAddress, kycStatus: parseKycStatus(claims), entitlement: parseEntitlement(claims) };
+    return { required: true, authenticated: Boolean(sub), sub, walletAddress, ...emailClaims(claims), kycStatus: parseKycStatus(claims), entitlement: parseEntitlement(claims) };
   } catch {
     return { required: true, authenticated: false };
   }
@@ -140,7 +151,7 @@ function verifyMock(req: Request): AuthSession {
       const sub = json[claimSub()] ?? json.sub;
       const walletAddress = (json[claimWallet()] ?? json.wallet_address)?.toLowerCase();
       if (sub || walletAddress) {
-        return { required: false, authenticated: true, sub, walletAddress, kycStatus: parseKycStatus(json), entitlement: parseEntitlement(json) };
+        return { required: false, authenticated: true, sub, walletAddress, ...emailClaims(json), kycStatus: parseKycStatus(json), entitlement: parseEntitlement(json) };
       }
     } catch {
       /* fall through to header */

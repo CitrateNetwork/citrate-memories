@@ -27,6 +27,7 @@ import {
 import { AUTH_MODE, OIDC_PUBLIC, MOCK_DEV_ADDRESS, CLAIM } from "./config";
 import { oidcEndpoints, logoutUrl } from "./discovery";
 import type { AuthContextValue } from "./types";
+import { RETURN_KEY, safeReturnPath } from "./return-to";
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
@@ -83,7 +84,7 @@ function useSession(): AuthContextValue {
     };
   }, []);
 
-  const login = useCallback(async () => {
+  const login = useCallback(async (returnTo?: string) => {
     if (AUTH_MODE !== "oidc") {
       // mock dev: post an unsigned token the server's mock verifier decodes,
       // then re-read the session. No authority, no redirect.
@@ -109,6 +110,8 @@ function useSession(): AuthContextValue {
     const state = crypto.randomUUID();
     sessionStorage.setItem(VERIFIER_KEY, verifier);
     sessionStorage.setItem(STATE_KEY, state);
+    if (returnTo) sessionStorage.setItem(RETURN_KEY, safeReturnPath(returnTo));
+    else sessionStorage.removeItem(RETURN_KEY);
     const challenge = await pkceChallenge(verifier);
     const ep = await oidcEndpoints();
     const url = new URL(ep.authorization);

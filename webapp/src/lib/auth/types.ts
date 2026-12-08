@@ -26,6 +26,10 @@ export interface AuthSession {
   sub?: string;
   /** The user's wallet address, if the identity carries one. Provisional claim. */
   walletAddress?: string;
+  /** The identity's email claim, verbatim, when the token carries one. */
+  email?: string;
+  /** True only when the authority asserted `email_verified: true`. */
+  emailVerified?: boolean;
   /** Live KYC status (AUTHSPINE); snapshot from the id_token, re-check /userinfo for high-value gates. Absent => "none". */
   kycStatus?: import("./entitlement").KycStatus;
   /** Centralized access entitlement (tier/role); null/undefined => Public (fail-safe). */
@@ -40,8 +44,11 @@ export interface AuthContextValue {
   sub?: string;
   /** Lower-cased wallet address, or undefined when logged out. */
   address?: `0x${string}`;
-  /** Begin login (mock: instant dev session; oidc: PKCE redirect). */
-  login: () => void | Promise<void>;
+  /**
+   * Begin login (mock: instant dev session; oidc: PKCE redirect). `returnTo` is a
+   * same-origin path to land on after the callback (defaults to "/").
+   */
+  login: (returnTo?: string) => void | Promise<void>;
   logout: () => void | Promise<void>;
   /** A bearer token for `Authorization` on API calls, or null when logged out. */
   getToken: () => Promise<string | null>;
