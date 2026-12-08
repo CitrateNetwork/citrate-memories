@@ -305,9 +305,21 @@ fn normalize(points: &mut [[f32; 3]]) {
         }
     }
     let s: [f32; 3] = [
-        if max[0] > f32::EPSILON { 1.0 / max[0] } else { 1.0 },
-        if max[1] > f32::EPSILON { 1.0 / max[1] } else { 1.0 },
-        if max[2] > f32::EPSILON { 1.0 / max[2] } else { 1.0 },
+        if max[0] > f32::EPSILON {
+            1.0 / max[0]
+        } else {
+            1.0
+        },
+        if max[1] > f32::EPSILON {
+            1.0 / max[1]
+        } else {
+            1.0
+        },
+        if max[2] > f32::EPSILON {
+            1.0 / max[2]
+        } else {
+            1.0
+        },
     ];
     for p in points.iter_mut() {
         for k in 0..3 {

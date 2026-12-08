@@ -81,7 +81,10 @@ fn git_stdout(args: &[&str]) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+        Err(format!(
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
     }
 }
 
@@ -336,7 +339,10 @@ fn federation_repos(base: &Path) -> Vec<String> {
             }
         }
     }
-    if std::env::var("MEM_INGEST_MANIFEST").map(|v| v.trim() != "off").unwrap_or(true) {
+    if std::env::var("MEM_INGEST_MANIFEST")
+        .map(|v| v.trim() != "off")
+        .unwrap_or(true)
+    {
         if let Some(name) = safe_repo(MANIFEST_REPO) {
             set.insert(name);
         }
@@ -375,7 +381,10 @@ fn remote_branches(repo: &str) -> Result<(String, Vec<(String, String)>), String
     let sym = git_stdout(&["ls-remote", "--symref", &url, "HEAD"])?;
     let default = sym
         .lines()
-        .find_map(|l| l.strip_prefix("ref:").and_then(|r| r.split_whitespace().next()))
+        .find_map(|l| {
+            l.strip_prefix("ref:")
+                .and_then(|r| r.split_whitespace().next())
+        })
         .and_then(|r| r.strip_prefix("refs/heads/"))
         .unwrap_or("")
         .to_string();
@@ -408,7 +417,11 @@ fn branch_drifted(repo: &str, store: &MemoryDagStore<MemoryNode>, all: &[MemoryN
         if *name == default {
             continue;
         }
-        let seen = ing.read_branch_watermark(store, name).ok().flatten().and_then(|w| w.head);
+        let seen = ing
+            .read_branch_watermark(store, name)
+            .ok()
+            .flatten()
+            .and_then(|w| w.head);
         if seen.as_deref() != Some(tip.as_str()) {
             return true; // new or advanced feature branch
         }
@@ -453,13 +466,20 @@ pub fn reconcile_into_queue(
                 continue;
             }
         };
-        let wm = Ingestor::new(repo.clone()).read_watermark(store).ok().flatten();
+        let wm = Ingestor::new(repo.clone())
+            .read_watermark(store)
+            .ok()
+            .flatten();
         let default_drift = is_drifted(wm.as_ref().and_then(|w| w.head.as_deref()), &remote);
         if default_drift || branch_drifted(&repo, store, &all) {
             queue
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push_back(PushEvent { repo: repo.clone(), git_ref: "refs/heads/HEAD".into(), after: remote });
+                .push_back(PushEvent {
+                    repo: repo.clone(),
+                    git_ref: "refs/heads/HEAD".into(),
+                    after: remote,
+                });
             enqueued += 1;
             tracing::info!("reconcile: {repo} drifted → enqueued for ingest");
         }
@@ -533,7 +553,10 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn run(args: &[&str]) {
-        assert!(Command::new("git").args(args).status().unwrap().success(), "git {args:?}");
+        assert!(
+            Command::new("git").args(args).status().unwrap().success(),
+            "git {args:?}"
+        );
     }
 
     /// Create a local git remote `<remotes>/<name>.git` with one commit; returns its
@@ -571,15 +594,25 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
 
         // Never ingested → drifted → enqueued exactly once.
-        assert_eq!(reconcile_into_queue(&store, &queue, &base), 1, "drifted repo enqueued");
+        assert_eq!(
+            reconcile_into_queue(&store, &queue, &base),
+            1,
+            "drifted repo enqueued"
+        );
         assert_eq!(queue.lock().unwrap().front().unwrap().repo, "citrate-y");
         queue.lock().unwrap().clear();
 
         // Actually ingest it (writes a watermark at HEAD), then reconcile again:
         // now current → nothing enqueued (the completeness guarantee is convergent).
         let mirror = ensure_mirror(&base, "citrate-y").expect("mirror");
-        Ingestor::new("citrate-y".to_string()).ingest_incremental(&mirror, &store).expect("ingest");
-        assert_eq!(reconcile_into_queue(&store, &queue, &base), 0, "current repo not re-enqueued");
+        Ingestor::new("citrate-y".to_string())
+            .ingest_incremental(&mirror, &store)
+            .expect("ingest");
+        assert_eq!(
+            reconcile_into_queue(&store, &queue, &base),
+            0,
+            "current repo not re-enqueued"
+        );
         assert!(queue.lock().unwrap().is_empty());
 
         std::env::remove_var("MEM_INGEST_GIT_BASE");
@@ -620,10 +653,19 @@ dep_repo = "citrate-chain"
         let got = manifest_repos(MANIFEST_FIXTURE);
         // Raw parse keeps order and does NOT validate (the caller does); archived
         // tables, [federation], and [[drift]] arrays never appear.
-        assert_eq!(got, vec!["citrate-chain", ".github", "citrate-new-thing", "../../etc"]);
-        assert!(!got.iter().any(|r| r == "citrate-monorepo-archive"), "archived repos are excluded");
+        assert_eq!(
+            got,
+            vec!["citrate-chain", ".github", "citrate-new-thing", "../../etc"]
+        );
+        assert!(
+            !got.iter().any(|r| r == "citrate-monorepo-archive"),
+            "archived repos are excluded"
+        );
         assert!(manifest_repos("").is_empty());
-        assert!(manifest_repos("[repos.]\narchived = false\n").is_empty(), "empty name ignored");
+        assert!(
+            manifest_repos("[repos.]\narchived = false\n").is_empty(),
+            "empty name ignored"
+        );
     }
 
     #[test]
@@ -635,16 +677,29 @@ dep_repo = "citrate-chain"
         let _ = std::fs::remove_dir_all(&base);
         // The manifest lives in the gateway's own citrate-federation mirror.
         std::fs::create_dir_all(base.join(MANIFEST_REPO)).unwrap();
-        std::fs::write(base.join(MANIFEST_REPO).join("manifest.toml"), MANIFEST_FIXTURE).unwrap();
+        std::fs::write(
+            base.join(MANIFEST_REPO).join("manifest.toml"),
+            MANIFEST_FIXTURE,
+        )
+        .unwrap();
         std::env::remove_var("MEM_INGEST_REPOS");
         std::env::remove_var("MEM_INGEST_MANIFEST");
 
         let repos = federation_repos(&base);
-        assert!(repos.contains(&"citrate-new-thing".to_string()), "never-mirrored manifest repo is swept");
+        assert!(
+            repos.contains(&"citrate-new-thing".to_string()),
+            "never-mirrored manifest repo is swept"
+        );
         assert!(repos.contains(&".github".to_string()));
-        assert!(repos.contains(&MANIFEST_REPO.to_string()), "control plane always swept");
+        assert!(
+            repos.contains(&MANIFEST_REPO.to_string()),
+            "control plane always swept"
+        );
         assert!(!repos.contains(&"citrate-monorepo-archive".to_string()));
-        assert!(!repos.iter().any(|r| r.contains('/')), "path-traversal name never reaches git: {repos:?}");
+        assert!(
+            !repos.iter().any(|r| r.contains('/')),
+            "path-traversal name never reaches git: {repos:?}"
+        );
 
         // Opt-out: MEM_INGEST_MANIFEST=off restores the mirrors+env-only behaviour.
         std::env::set_var("MEM_INGEST_MANIFEST", "off");
@@ -659,7 +714,8 @@ dep_repo = "citrate-chain"
         let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("mem-manifest-rec-{}-{}", std::process::id(), n));
+        let root =
+            std::env::temp_dir().join(format!("mem-manifest-rec-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&root);
         let remotes = root.join("remotes");
         make_remote(&remotes, "citrate-fresh");
@@ -667,7 +723,10 @@ dep_repo = "citrate-chain"
         std::fs::write(&manifest, "[repos.citrate-fresh]\ntier = \"2\"\n").unwrap();
 
         std::env::set_var("MEM_INGEST_GIT_BASE", remotes.to_string_lossy().to_string());
-        std::env::set_var("MEM_INGEST_MANIFEST", manifest.to_string_lossy().to_string());
+        std::env::set_var(
+            "MEM_INGEST_MANIFEST",
+            manifest.to_string_lossy().to_string(),
+        );
         std::env::remove_var("MEM_INGEST_REPOS");
 
         let store = MemoryDagStore::new(Box::new(mem_store::kv::InMemoryKv::new()));
@@ -689,13 +748,18 @@ dep_repo = "citrate-chain"
     fn drain_state() -> AppState {
         use std::sync::RwLock;
         AppState {
-            store: Arc::new(MemoryDagStore::new(Box::new(mem_store::kv::InMemoryKv::new()))),
+            store: Arc::new(MemoryDagStore::new(Box::new(
+                mem_store::kv::InMemoryKv::new(),
+            ))),
             embedder: None,
             index_cache: Arc::new(mem_query::TenantIndexCache::new()),
             write_gate: Arc::new(Mutex::new(())),
             audit: Arc::new(Mutex::new(mem_authz::AuditChain::new())),
             signing_key: crate::auth::signing_key_from_seed("drain-test-seed"),
-            control: Arc::new(RwLock::new(crate::control::Control { orgs: vec![], memberships: vec![] })),
+            control: Arc::new(RwLock::new(crate::control::Control {
+                orgs: vec![],
+                memberships: vec![],
+            })),
             org_id: Arc::new("o".into()),
             store_path: Arc::new("mem".into()),
             chain_rpc: None,
@@ -738,16 +802,28 @@ dep_repo = "citrate-chain"
             });
         }
         let base = root.join("mirrors");
-        assert_eq!(drain_once(&state, &base), 2, "duplicates coalesce; both repos ingested");
+        assert_eq!(
+            drain_once(&state, &base),
+            2,
+            "duplicates coalesce; both repos ingested"
+        );
         assert!(state.ingest_queue.lock().unwrap().is_empty());
         for r in ["citrate-a", "citrate-b"] {
-            let wm = Ingestor::new(r.to_string()).read_watermark(&state.store).unwrap();
-            assert!(wm.and_then(|w| w.head).is_some(), "{r} canonical watermark stamped");
+            let wm = Ingestor::new(r.to_string())
+                .read_watermark(&state.store)
+                .unwrap();
+            assert!(
+                wm.and_then(|w| w.head).is_some(),
+                "{r} canonical watermark stamped"
+            );
         }
         let bw = Ingestor::new("citrate-a".to_string())
             .read_branch_watermark(&state.store, "feat/z")
             .unwrap();
-        assert!(bw.is_some(), "branch layer still runs after the canonical pass");
+        assert!(
+            bw.is_some(),
+            "branch layer still runs after the canonical pass"
+        );
 
         std::env::remove_var("MEM_INGEST_GIT_BASE");
         let _ = std::fs::remove_dir_all(&root);
@@ -783,10 +859,16 @@ dep_repo = "citrate-chain"
         run(&["-C", &s, "commit", "-q", "-m", "wip"]);
         run(&["-C", &s, "checkout", "-q", "main"]); // HEAD back to the default
 
-        std::env::set_var("MEM_INGEST_GIT_BASE", root.join("remotes").to_string_lossy().to_string());
+        std::env::set_var(
+            "MEM_INGEST_GIT_BASE",
+            root.join("remotes").to_string_lossy().to_string(),
+        );
         let store = MemoryDagStore::new(Box::new(mem_store::kv::InMemoryKv::new()));
         // A non-default branch with no per-branch watermark is drift → needs a drain.
-        assert!(branch_drifted("citrate-b", &store, &[]), "a new feature branch must register as drift");
+        assert!(
+            branch_drifted("citrate-b", &store, &[]),
+            "a new feature branch must register as drift"
+        );
 
         std::env::remove_var("MEM_INGEST_GIT_BASE");
         let _ = std::fs::remove_dir_all(&root);
@@ -797,7 +879,8 @@ dep_repo = "citrate-chain"
         let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("mem-mirror-test-{}-{}", std::process::id(), n));
+        let root =
+            std::env::temp_dir().join(format!("mem-mirror-test-{}-{}", std::process::id(), n));
         let _ = std::fs::remove_dir_all(&root);
         let remotes = root.join("remotes");
         // Named with the `.git` suffix the URL builder appends.
@@ -825,7 +908,10 @@ dep_repo = "citrate-chain"
         run(&["-C", &s, "add", "."]);
         run(&["-C", &s, "commit", "-q", "-m", "second"]);
         ensure_mirror(&mirrors, "citrate-x").expect("fetch");
-        assert!(mdir.join("b.txt").exists(), "mirror fast-forwarded to new commit");
+        assert!(
+            mdir.join("b.txt").exists(),
+            "mirror fast-forwarded to new commit"
+        );
 
         std::env::remove_var("MEM_INGEST_GIT_BASE");
         let _ = std::fs::remove_dir_all(&root);
