@@ -12,7 +12,7 @@
  * Always answers 200 with a {@link ConnectStatus} (the state is data, not an
  * HTTP error) except when the per-account rate limit sheds load (429).
  */
-import { verifySession, tokenFromRequest } from "@/lib/auth/session";
+import { verifySession, tokenFromRequest, pqSigFromRequest } from "@/lib/auth/session";
 import { checkRateLimit, clientIp } from "@/lib/api/ratelimit";
 import { gateway, GatewayError } from "@/lib/gateway/client";
 import { publicGatewayMessage } from "@/lib/gateway/bff";
@@ -41,7 +41,7 @@ export async function GET(req: Request): Promise<Response> {
 
   let access: ConnectAccess;
   try {
-    await gateway.orgHealth({ sub: session.sub, token: tokenFromRequest(req) }, CONNECT_ORG);
+    await gateway.orgHealth({ sub: session.sub, token: tokenFromRequest(req), pqSig: pqSigFromRequest(req) }, CONNECT_ORG);
     access = "granted";
   } catch (e) {
     access = e instanceof GatewayError ? accessFromGatewayError(e.status, publicGatewayMessage(e)) : "unavailable";

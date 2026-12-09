@@ -44,6 +44,12 @@ export interface GatewayCaller {
   sub: string;
   /** The caller's verified bearer token; forwarded to the gateway by default. */
   token?: string | null;
+  /**
+   * CONSUMER-VERIFIERS: the bearer's detached ML-DSA-65 signature (`<protected>.<signature>`).
+   * mem-gateway REQUIRES it in `X-Citrate-PQ-Sig` next to the bearer and refuses the call
+   * without it; it is sent only with the bearer.
+   */
+  pqSig?: string | null;
 }
 
 /**
@@ -63,6 +69,7 @@ function callerHeaders(caller: GatewayCaller): Record<string, string> {
     headers["x-dev-sub"] = caller.sub;
   } else if (caller.token) {
     headers.authorization = `Bearer ${caller.token}`;
+    if (caller.pqSig) headers["x-citrate-pq-sig"] = caller.pqSig;
   }
   return headers;
 }

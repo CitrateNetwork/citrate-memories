@@ -3,20 +3,28 @@
  * client. Only the HTTP layer is stood in: a loopback JWKS (the identity
  * authority) and a loopback gateway that answers `/api/orgs/:org/health` the way
  * mem-gateway's membership gate does (200 / 401 / 403 / 503).
+ *
+ * CONSUMER-VERIFIERS: tokens are dual-signed (RS256 RSA-3072 + a detached ML-DSA-65
+ * half under the pinned key; the test key stands in for the empty production pin),
+ * the browser carries the signature in two cookies, and the fake gateway, like the
+ * real one, refuses a bearer that arrives without `X-Citrate-PQ-Sig`.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type CryptoKey, exportJWK, generateKeyPair, SignJWT } from "jose";
-import { ID_COOKIE } from "@/lib/auth/cookies";
+import { ID_COOKIE, pqSigCookies } from "@/lib/auth/cookies";
+import { authority, signDual } from "@/lib/auth/__fixtures__/dualToken";
+
+vi.mock("@/lib/auth/identity-pq-pin", async () => {
+  const { authority: a } = await import("@/lib/auth/__fixtures__/dualToken");
+  return { IDENTITY_PQ_PIN: a().pq.pin };
+});
 
 const ISSUER = "https://auth.test";
 const AUDIENCE = "memrizz";
-const KID = "connect-status-test";
 
-let key: CryptoKey;
 let jwks: Server;
 let gw: Server;
 let jwksUrl = "";
@@ -24,23 +32,24 @@ let gwOrigin = "";
 /** sub → how the fake gateway answers that caller. */
 const gatewayAnswers = new Map<string, { status: number; body: unknown }>();
 let lastAuth: string | null = null;
+let lastPqSig: string | null = null;
 let lastPath: string | null = null;
 
-async function mint(sub: string, claims: Record<string, unknown>): Promise<string> {
+/** A dual-signed id_token; `.toString()` is the compact RS256 token (the bearer). */
+type Minted = { idToken: string; pqSig: string; toString(): string };
+async function mint(sub: string, claims: Record<string, unknown>, aud = AUDIENCE): Promise<Minted> {
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT(claims)
-    .setProtectedHeader({ alg: "RS256", kid: KID })
-    .setIssuer(ISSUER)
-    .setAudience(AUDIENCE)
-    .setSubject(sub)
-    .setIssuedAt(now - 30)
-    .setExpirationTime(now + 300)
-    .sign(key);
+  const t = signDual({ ...claims, iss: ISSUER, aud, sub, iat: now - 30, exp: now + 300 });
+  return { ...t, toString: () => t.idToken };
 }
 
-function cookieReq(token?: string): Request {
+/** The browser's cookies: the id_token and the two halves of its ML-DSA-65 signature. */
+function cookieReq(token?: Minted): Request {
+  const jar = token
+    ? [`${ID_COOKIE}=${token.idToken}`, ...pqSigCookies(token.pqSig, 300).map((c) => c.split(";")[0])].join("; ")
+    : "";
   return new Request("https://memrizz.test/api/connect/status", {
-    headers: token ? { cookie: `${ID_COOKIE}=${token}` } : {},
+    headers: jar ? { cookie: jar } : {},
   });
 }
 
@@ -60,9 +69,7 @@ async function loadRoute(env: Record<string, string | undefined> = {}) {
 }
 
 beforeAll(async () => {
-  ({ privateKey: key } = await generateKeyPair("RS256", { extractable: true }));
-  const jwk = await exportJWK(key);
-  const pub = { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: "RS256", use: "sig", kid: KID };
+  const pub = authority().rsa.jwk;
   jwks = createServer((_req, res) => {
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ keys: [pub] }));
@@ -72,7 +79,15 @@ beforeAll(async () => {
 
   gw = createServer((req, res) => {
     lastAuth = (req.headers.authorization as string) ?? null;
+    lastPqSig = (req.headers["x-citrate-pq-sig"] as string) ?? null;
     lastPath = req.url ?? null;
+    // Like mem-gateway (OidcVerifier::verify_principal): no ML-DSA-65 half, no access.
+    if (lastAuth && !lastPqSig) {
+      res.statusCode = 401;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "missing x-citrate-pq-sig" }));
+      return;
+    }
     // The gateway authenticates the bearer itself; the fake keys on the JWT sub.
     let sub = "";
     try {
@@ -125,6 +140,8 @@ describe("GET /api/connect/status", () => {
     });
     expect(lastPath).toBe("/api/orgs/citrate-federation/health");
     expect(lastAuth).toBe(`Bearer ${tok}`);
+    // CONSUMER-VERIFIERS: the ML-DSA-65 half rides next to the bearer, rejoined from the cookies.
+    expect(lastPqSig).toBe(tok.pqSig);
   });
 
   it("no_access: gateway 403 no membership, non-Citrate email", async () => {
