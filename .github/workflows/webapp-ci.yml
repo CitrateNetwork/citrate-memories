@@ -45,7 +45,9 @@ jobs:
       - name: Test-count ratchet (Rule 3 — never decreases)
         run: |
           baseline=$(node -e "process.stdout.write(String(require('./.agentile/coverage/baseline.json').tests.count))")
-          actual=$(pnpm vitest run --reporter=json 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>process.stdout.write(String(JSON.parse(d).numTotalTests)))")
+          # `pnpm -s`: pnpm's own notices (e.g. an engines warning on a non-24 local Node)
+          # go to stdout and would corrupt the JSON this step parses.
+          actual=$(pnpm -s vitest run --reporter=json 2>/dev/null | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>process.stdout.write(String(JSON.parse(d).numTotalTests)))")
           echo "baseline=$baseline actual=$actual"
           if [ "$actual" -lt "$baseline" ]; then
             echo "::error::test count $actual is below baseline $baseline (Rule 3 ratchet)"; exit 1
