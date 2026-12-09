@@ -240,6 +240,13 @@ async fn main() {
     eprintln!("mem-gateway: org={} store={} ({node_count} nodes / {edge_count} edges, encrypted_at_rest={encrypted})", args.org, args.store);
     if oidc.is_some() {
         eprintln!("mem-gateway: AUTH = OIDC (fail-closed); dev-auth ignored");
+        // CONSUMER-VERIFIERS: identity tokens need their ML-DSA-65 half under the build's pin.
+        if oidc.as_ref().is_some_and(|o| !o.pq_pinned()) {
+            eprintln!(
+                "mem-gateway: WARNING this build pins no identity ML-DSA-65 key \
+                 (src/identity_pq_pin.rs is empty): every OIDC token is refused (401)"
+            );
+        }
         if allow_dev_auth {
             eprintln!("mem-gateway: note MEM_GATEWAY_ALLOW_DEV_AUTH=1 is ignored while OIDC is on");
         }

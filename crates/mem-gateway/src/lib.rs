@@ -22,6 +22,7 @@
 pub mod allowlist;
 pub mod auth;
 pub mod control;
+pub mod identity_pq_pin;
 pub mod scene;
 pub mod webhook;
 
