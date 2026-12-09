@@ -7,7 +7,7 @@ title = "citrate-memories gitleaks"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Test-only fixtures and documented placeholders (no real credentials)"
 paths = [
   # CONSUMER-VERIFIERS: citrate-pqc golden/jws-dual-v1.json vendored as a test fixture: a
@@ -31,3 +31,14 @@ regexes = [
   # False positive: a doc comment about L2-normalised embedding vectors.
   '''L2-normalised''',
 ]
+
+[[allowlists]]
+description = "Crate name libcrux-sha3 in Cargo.lock dependency lists (same entry as citrate-chain #616/#628)"
+# CONSUMER-VERIFIERS: mem-gateway takes citrate-pqc (`jws`), which brings libcrux-ml-dsa. In
+# Cargo.lock its dependency array lists "libcrux-secrets 0.0.x" (a key-like name) right above
+# "libcrux-sha3", and the generic-api-key rule reads the crate name libcrux-sha3 as the secret.
+# Only that rule, and only a secret that is exactly this crate name, is allowed; every other
+# value next to a key-like name is still reported, in every file.
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^libcrux-sha3$''']
