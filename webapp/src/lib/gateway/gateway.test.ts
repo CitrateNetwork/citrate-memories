@@ -13,6 +13,7 @@ let server: Server;
 let origin: string;
 let lastDevSub: string | null = null;
 let lastAuth: string | null = null;
+let lastPqSig: string | null = null;
 let lastBody: string | null = null;
 
 function send(res: ServerResponse, status: number, body: unknown) {
@@ -25,6 +26,7 @@ beforeAll(async () => {
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     lastDevSub = (req.headers["x-dev-sub"] as string) ?? null;
     lastAuth = (req.headers["authorization"] as string) ?? null;
+    lastPqSig = (req.headers["x-citrate-pq-sig"] as string) ?? null;
     const url = new URL(req.url ?? "/", "http://x");
     const p = url.pathname;
     // write route (gap G-1)
@@ -142,6 +144,36 @@ describe("gateway client", () => {
     await gateway.listOrgs({ sub: "did:citrate:aleia", token: null }).catch(() => undefined);
     expect(lastDevSub, "no x-dev-sub fallback when the bearer is missing").toBeNull();
     expect(lastAuth).toBeNull();
+  });
+
+  // CONSUMER-VERIFIERS: mem-gateway REQUIRES the id_token's detached ML-DSA-65 half in
+  // `X-Citrate-PQ-Sig` next to the bearer (OidcVerifier::verify_principal(token, pq_sig)).
+  it("forwards the caller's ML-DSA-65 signature as X-Citrate-PQ-Sig next to the bearer", async () => {
+    delete process.env.MEM_GATEWAY_DEV_SUB;
+    lastAuth = null;
+    lastPqSig = null;
+    const { gateway } = await import("./client");
+    await gateway.listOrgs({ sub: "did:citrate:aleia", token: "tok-123", pqSig: "prot.sig" });
+    expect(lastAuth).toBe("Bearer tok-123");
+    expect(lastPqSig).toBe("prot.sig");
+    // Every verb carries it (body routes too).
+    lastPqSig = null;
+    await gateway.assert({ sub: "u", token: "t", pqSig: "prot.sig2" }, "citrate-federation", "mem-gateway", { content: "c" }).catch(() => undefined);
+    expect(lastPqSig).toBe("prot.sig2");
+  });
+
+  it("never sends X-Citrate-PQ-Sig without a bearer, or in dev-sub mode", async () => {
+    lastPqSig = null;
+    const { gateway } = await import("./client");
+    await gateway.listOrgs({ sub: "u", pqSig: "prot.sig" }).catch(() => undefined);
+    expect(lastPqSig).toBeNull();
+    process.env.MEM_GATEWAY_DEV_SUB = "1";
+    try {
+      await gateway.listOrgs({ sub: "u", token: "t", pqSig: "prot.sig" });
+      expect(lastPqSig).toBeNull();
+    } finally {
+      delete process.env.MEM_GATEWAY_DEV_SUB;
+    }
   });
 
   it("uses x-dev-sub ONLY when MEM_GATEWAY_DEV_SUB=1 is set", async () => {
@@ -288,6 +320,17 @@ describe("BFF route handler — auth gate", () => {
     // MEM-B-013: the BFF forwards the caller's verified bearer, not x-dev-sub.
     expect(lastAuth).toMatch(/^Bearer /);
     expect(lastDevSub).toBeNull();
+  });
+
+  it("the BFF forwards the caller's X-Citrate-PQ-Sig to the gateway with the bearer", async () => {
+    const { GET } = await loadOrgsRoute();
+    lastPqSig = null;
+    const sig = `${Buffer.from('{"alg":"ML-DSA-65","kid":"k","typ":"JWT"}').toString("base64url")}.${Buffer.alloc(3309, 3).toString("base64url")}`;
+    const res = await GET(new Request("http://app/api/orgs", {
+      headers: { authorization: `Bearer ${mockToken({ sub: "did:citrate:aleia" })}`, "x-citrate-pq-sig": sig },
+    }));
+    expect(res.status).toBe(200);
+    expect(lastPqSig).toBe(sig);
   });
 
   it("BYOM connect token (G-7 client): mints a scoped token, 503 without a secret", async () => {

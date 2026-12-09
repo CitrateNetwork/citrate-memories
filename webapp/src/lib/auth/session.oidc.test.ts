@@ -3,29 +3,48 @@
  * registered RP of the Citrate identity authority.
  *
  * HERMETIC, headless proof that `verifySession` (oidc mode) verifies
- * authority-shaped ID tokens against a JWKS: mint an RS256 keypair with jose,
- * serve its public half over a real loopback JWKS endpoint, point the verifier at
+ * authority-shaped, dual-signed ID tokens (CONSUMER-VERIFIERS: RS256 RSA-3072 +
+ * a detached ML-DSA-65 half under the pinned key, keys from node:crypto): serve the
+ * RSA public half over a real loopback JWKS endpoint, point the verifier at
  * it via the production env seam (OIDC_JWKS_URL / OIDC_ISSUER / OIDC_AUDIENCE),
  * and assert ACCEPT on valid + REJECT on wrong aud / wrong iss / bad sig /
  * expired / missing config.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
-import { type CryptoKey, exportJWK, generateKeyPair, SignJWT } from "jose";
+import {
+  authority,
+  pqSigner,
+  rsaSigner,
+  signDual,
+  startAuthorityServer,
+  tamperPqSig,
+  type RsaSigner,
+} from "./__fixtures__/dualToken";
+import { ID_COOKIE, PQ_COOKIE_0, PQ_COOKIE_1, pqSigCookies } from "./cookies";
+
+// CONSUMER-VERIFIERS: identity tokens are dual-signed (RS256 RSA-3072 + detached
+// ML-DSA-65). The production pin is empty until the soak key sitting; this file
+// pins the test authority's ML-DSA-65 key in its place.
+vi.mock("./identity-pq-pin", async () => {
+  const { authority: a } = await import("./__fixtures__/dualToken");
+  return { IDENTITY_PQ_PIN: a().pq.pin };
+});
 
 const ISSUER = "http://localhost:3000";
 const AUDIENCE = "memrizz";
 const WALLET = "0xF78C4B2091Ad55E0A7c0E3b8F4a1D9C62B0d2915"; // mixed case on purpose
 const SUB = "did:citrate:user-1";
-const KID = "citrate-authority-test-1";
 
-let privateKey: CryptoKey;
-let foreignKey: CryptoKey;
-let jwksServer: Server;
+let foreignKey: RsaSigner;
+let srv: Awaited<ReturnType<typeof startAuthorityServer>>;
 let jwksUrl: string;
-let jwksBody: { keys: Record<string, unknown>[] };
 
+interface Dual {
+  idToken: string;
+  pqSig: string;
+}
+
+/** Mint an authority-shaped, dual-signed ID token (RS256 + ML-DSA-65). */
 async function mintToken(
   opts: {
     iss?: string;
@@ -33,32 +52,34 @@ async function mintToken(
     sub?: string;
     wallet?: string;
     expSec?: number;
-    signer?: CryptoKey;
+    signer?: RsaSigner;
   } = {},
-): Promise<string> {
+): Promise<Dual> {
   const {
     iss = ISSUER,
     aud = AUDIENCE,
     sub = SUB,
     wallet = WALLET,
     expSec = 300,
-    signer = privateKey,
+    signer = authority().rsa,
   } = opts;
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ wallet_address: wallet })
-    .setProtectedHeader({ alg: "RS256", kid: KID })
-    .setIssuer(iss)
-    .setAudience(aud)
-    .setSubject(sub)
-    .setIssuedAt(now - 60)
-    .setExpirationTime(now + expSec)
-    .sign(signer);
+  return signDual({ wallet_address: wallet, iss, aud, sub, iat: now - 60, exp: now + expSec }, { rsa: signer });
 }
 
-function bearerReq(token: string): Request {
+/** Bearer id_token + X-Citrate-PQ-Sig (the service / BFF shape). */
+function bearerReq(t: Dual): Request {
   return new Request("http://memrizz.local/api/whoami", {
-    headers: { authorization: `Bearer ${token}` },
+    headers: { authorization: `Bearer ${t.idToken}`, "x-citrate-pq-sig": t.pqSig },
   });
+}
+
+/** Browser shape: the httpOnly id cookie + the two ML-DSA-65 halves. */
+function cookieReq(t: Dual, drop?: string): Request {
+  const jar = [`${ID_COOKIE}=${encodeURIComponent(t.idToken)}`, ...pqSigCookies(t.pqSig, 300).map((c) => c.split(";")[0])]
+    .filter((c) => !drop || !c.startsWith(`${drop}=`))
+    .join("; ");
+  return new Request("http://memrizz.local/api/whoami", { headers: { cookie: jar } });
 }
 
 async function loadVerifier() {
@@ -71,24 +92,14 @@ async function loadVerifier() {
 }
 
 beforeAll(async () => {
-  ({ privateKey } = await generateKeyPair("RS256", { extractable: true }));
-  ({ privateKey: foreignKey } = await generateKeyPair("RS256", { extractable: true }));
-
-  const jwk = await exportJWK(privateKey);
-  const publicJwk = { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: "RS256", use: "sig", kid: KID };
-  jwksBody = { keys: [publicJwk] };
-
-  jwksServer = createServer((_req, res) => {
-    res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify(jwksBody));
-  });
-  await new Promise<void>((resolve) => jwksServer.listen(0, "127.0.0.1", () => resolve()));
-  const { port } = jwksServer.address() as AddressInfo;
-  jwksUrl = `http://127.0.0.1:${port}/jwks`;
+  authority();
+  foreignKey = rsaSigner("citrate-test-rsa-1"); // a foreign key under the published kid
+  srv = await startAuthorityServer();
+  jwksUrl = srv.jwksUrl;
 });
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => jwksServer.close(() => resolve()));
+  await srv.close();
 });
 
 describe("OIDC RP verification — Memrizz ⇄ Citrate authority", () => {
@@ -134,6 +145,61 @@ describe("OIDC RP verification — Memrizz ⇄ Citrate authority", () => {
     const s = await verifySession(new Request("http://memrizz.local/api/whoami"));
     expect(s.required).toBe(true);
     expect(s.authenticated).toBe(false);
+  });
+
+  // --- CONSUMER-VERIFIERS: the ML-DSA-65 half is REQUIRED -------------------
+
+  it("ACCEPTS the browser cookie transport (id cookie + both ML-DSA-65 halves)", async () => {
+    const { verifySession } = await loadVerifier();
+    const s = await verifySession(cookieReq(await mintToken()));
+    expect(s.authenticated).toBe(true);
+    expect(s.sub).toBe(SUB);
+  });
+
+  it("REJECTS a Bearer token without X-Citrate-PQ-Sig (no RSA-only path)", async () => {
+    const { verifySession } = await loadVerifier();
+    const t = await mintToken();
+    const s = await verifySession(new Request("http://memrizz.local/api/whoami", { headers: { authorization: `Bearer ${t.idToken}` } }));
+    expect(s.authenticated).toBe(false);
+  });
+
+  it("REJECTS the cookie transport when either ML-DSA-65 half is missing", async () => {
+    const { verifySession } = await loadVerifier();
+    const t = await mintToken();
+    expect((await verifySession(cookieReq(t, PQ_COOKIE_0))).authenticated).toBe(false);
+    expect((await verifySession(cookieReq(t, PQ_COOKIE_1))).authenticated).toBe(false);
+  });
+
+  it("REJECTS a tampered ML-DSA-65 half, an unpinned kid and an imposter key under the pinned kid", async () => {
+    const { verifySession } = await loadVerifier();
+    const t = await mintToken();
+    expect((await verifySession(bearerReq({ ...t, pqSig: tamperPqSig(t.pqSig) }))).authenticated).toBe(false);
+    const now = Math.floor(Date.now() / 1000);
+    const c = { iss: ISSUER, aud: AUDIENCE, sub: SUB, iat: now - 60, exp: now + 300 };
+    expect((await verifySession(bearerReq(signDual(c, { pq: pqSigner("citrate-pq-unpinned") })))).authenticated).toBe(false);
+    expect((await verifySession(bearerReq(signDual(c, { pq: pqSigner(authority().pq.kid) })))).authenticated).toBe(false);
+  });
+
+  it("REJECTS every token while the build pins no ML-DSA-65 key (empty pin), logging why", async () => {
+    vi.resetModules();
+    vi.doMock("./identity-pq-pin", () => ({ IDENTITY_PQ_PIN: "" }));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      process.env.NEXT_PUBLIC_AUTH_MODE = "oidc";
+      process.env.OIDC_ISSUER = ISSUER;
+      process.env.OIDC_AUDIENCE = AUDIENCE;
+      process.env.OIDC_JWKS_URL = jwksUrl;
+      const { verifySession } = await import("./session");
+      const t = await mintToken();
+      expect((await verifySession(bearerReq(t))).authenticated).toBe(false);
+      expect((await verifySession(cookieReq(t))).authenticated).toBe(false);
+      const logged = errors.mock.calls.map((a) => String(a[0])).join("\n");
+      expect(logged).toMatch(/pins no identity ML-DSA-65 key/);
+      expect(logged).not.toContain(t.idToken.split(".")[1]);
+    } finally {
+      errors.mockRestore();
+      vi.doMock("./identity-pq-pin", () => ({ IDENTITY_PQ_PIN: authority().pq.pin }));
+    }
   });
 
   // FUA-EXPLORER-01: audience/issuer enforcement must not be optional.
