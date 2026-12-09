@@ -39,7 +39,7 @@ jsonwebtoken = { version = "9", optional = true }
 # ML-DSA-65); the gateway REQUIRES the ML-DSA-65 half (header X-Citrate-PQ-Sig) under the identity
 # key pinned in the build (src/identity_pq_pin.rs). `jws` = verify only. Rule 12 [[drift]] row
 # (crates/mem-gateway/Cargo.toml) in the citrate-federation manifest.
-citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "8b5bf449ba27ac33091c0d12383910513f55897f", default-features = false, features = ["jws"], optional = true }
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "37b956ce7364836b508334784d7fcdda5264621a", default-features = false, features = ["jws"], optional = true }
 # RSA modulus size check (RSA-3072 floor); the same base64 0.22 citrate-pqc locks.
 base64 = { version = "0.22", optional = true }
 tracing = { version = "0.1", optional = true }
@@ -66,4 +66,4 @@ required-features = ["server", "rocksdb"]
 # CONSUMER-VERIFIERS test-only: mint the ML-DSA-65 cosignature of test id_tokens (rand_core: its RNG;
 # same version citrate-pqc already locks).
 rand_core = { version = "0.6.4", features = ["getrandom"] }
-citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "8b5bf449ba27ac33091c0d12383910513f55897f", default-features = false, features = ["jws", "sign"] }
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "37b956ce7364836b508334784d7fcdda5264621a", default-features = false, features = ["jws", "sign"] }
