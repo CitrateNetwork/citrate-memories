@@ -10,6 +10,10 @@ useDefault = true
 [allowlist]
 description = "Test-only fixtures and documented placeholders (no real credentials)"
 paths = [
+  # CONSUMER-VERIFIERS: citrate-pqc golden/jws-dual-v1.json vendored as a test fixture: a
+  # dual-signed TEST id_token (public halves only, keys discarded at generation), which the
+  # default jwt rule matches. Exact path, no wildcard; every other rule still runs elsewhere.
+  '''^webapp/src/lib/auth/__fixtures__/jws-dual-v1\.json$''',
   # Throwaway 2048-bit RSA key used ONLY under #[cfg(test)] to sign JWTs in the
   # OIDC verifier unit tests (crates/mem-gateway/src/oidc.rs). Not a credential.
   '''crates/mem-gateway/src/testdata/oidc_test_rsa\.pem''',
