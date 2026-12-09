@@ -13,6 +13,9 @@ paths = [
   # Throwaway 2048-bit RSA key used ONLY under #[cfg(test)] to sign JWTs in the
   # OIDC verifier unit tests (crates/mem-gateway/src/oidc.rs). Not a credential.
   '''crates/mem-gateway/src/testdata/oidc_test_rsa\.pem''',
+  # CONSUMER-VERIFIERS: throwaway RSA-3072 key used ONLY under #[cfg(test)] to sign
+  # dual-signed test id_tokens for auth::OidcVerifier (identity #80 RSA floor). Not a credential.
+  '''crates/mem-gateway/src/testdata/oidc_test_rsa3072\.pem''',
   # Chain-state ingest test fixture: recorded on-chain block data (public
   # Ethereum-style addresses / tx hashes for chain 40204). Not secrets.
   '''crates/mem-ingest/tests/fixtures/40204\.json''',
