@@ -16,6 +16,10 @@ blake3.workspace = true
 hex.workspace = true
 chacha20poly1305.workspace = true
 getrandom.workspace = true
+# L9-WP15: wipe the KEK and unwrapped tenant keys (already in the lockfile via chacha20poly1305).
+zeroize = "1"
+# L9-WP15: the SP 800-56C one-step KDF (SHA-256) that derives the KEK from the host store key.
+sha2 = "0.10"
 rocksdb = { version = "0.22", optional = true, default-features = false, features = ["snappy"] }
 
 [features]

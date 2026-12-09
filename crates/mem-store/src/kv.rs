@@ -53,6 +53,14 @@ pub trait KvStore: Send + Sync {
     fn kv_checkpoint(&self, _dest: &std::path::Path) -> Result<(), String> {
         Err("checkpoint not supported by this backend".to_string())
     }
+
+    /// L9-WP15: make overwritten values of `cf` unrecoverable from the store's files. RocksDB
+    /// keeps an overwritten value in older SST files (and the WAL) until compaction; after a
+    /// security-relevant rewrite (the keyring re-wrapped under a KEK) this forces it. Backends
+    /// that keep no old versions (in-memory) have nothing to do.
+    fn kv_purge_overwritten(&self, _cf: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A real, fully-functional in-memory backend (not a mock — Rule 1). Used as the

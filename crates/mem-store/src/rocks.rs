@@ -12,6 +12,8 @@ use crate::kv::{KvOp, KvStore};
 
 pub struct RocksKv {
     db: DB,
+    /// The column families opened (flushed together by `kv_purge_overwritten`).
+    cfs: Vec<String>,
 }
 
 impl RocksKv {
@@ -26,7 +28,10 @@ impl RocksKv {
             .map(|name| ColumnFamilyDescriptor::new(*name, Options::default()))
             .collect();
         let db = DB::open_cf_descriptors(&opts, path, descriptors).map_err(|e| e.to_string())?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            cfs: cfs.iter().map(|c| c.to_string()).collect(),
+        })
     }
 
     fn cf(&self, cf: &str) -> Result<&rocksdb::ColumnFamily, String> {
@@ -90,6 +95,26 @@ impl KvStore for RocksKv {
         Ok(out)
     }
 
+    /// Flush every column family (so no WAL file still holds an old value), then compact `cf`
+    /// down to the bottommost level, so SST files holding overwritten versions are rewritten and
+    /// deleted. Used after the keyring is re-wrapped under a KEK (L9-WP15).
+    fn kv_purge_overwritten(&self, cf: &str) -> Result<(), String> {
+        let mut fo = rocksdb::FlushOptions::default();
+        fo.set_wait(true);
+        for name in &self.cfs {
+            let h = self.cf(name)?;
+            self.db.flush_cf_opt(h, &fo).map_err(|e| e.to_string())?;
+        }
+        self.db.flush_wal(true).map_err(|e| e.to_string())?;
+        let mut co = rocksdb::CompactOptions::default();
+        co.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        co.set_exclusive_manual_compaction(true);
+        let h = self.cf(cf)?;
+        self.db
+            .compact_range_cf_opt(h, None::<&[u8]>, None::<&[u8]>, &co);
+        Ok(())
+    }
+
     /// Real atomic + durable batch (the contract the default impl warns about).
     fn kv_write_batch(&self, ops: &[KvOp]) -> Result<(), String> {
         let mut batch = WriteBatch::default();
@@ -123,7 +148,10 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let mut p = std::env::temp_dir();
-        p.push(format!("memstore-rocks-{tag}-{}-{nanos}", std::process::id()));
+        p.push(format!(
+            "memstore-rocks-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
         p
     }
 
@@ -146,7 +174,10 @@ mod tests {
         }
         {
             let kv = RocksKv::open(&dir, &["cf"]).expect("reopen");
-            assert_eq!(kv.kv_get("cf", b"durable").expect("get"), Some(b"yes".to_vec()));
+            assert_eq!(
+                kv.kv_get("cf", b"durable").expect("get"),
+                Some(b"yes".to_vec())
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -166,8 +197,14 @@ mod tests {
         }
         // The checkpoint opens on its own and carries the data.
         let restored = RocksKv::open(&dest, &["cf"]).expect("open checkpoint");
-        assert_eq!(restored.kv_get("cf", b"k1").expect("get"), Some(b"v1".to_vec()));
-        assert_eq!(restored.kv_get("cf", b"k2").expect("get"), Some(b"v2".to_vec()));
+        assert_eq!(
+            restored.kv_get("cf", b"k1").expect("get"),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            restored.kv_get("cf", b"k2").expect("get"),
+            Some(b"v2".to_vec())
+        );
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dest);
     }
@@ -185,8 +222,76 @@ mod tests {
             kv.kv_checkpoint(&dest).expect("checkpoint");
         }
         std::fs::remove_dir_all(&src).expect("nuke the source");
-        let restored = RocksKv::open(&dest, &["cf"]).expect("checkpoint still opens after source is gone");
-        assert_eq!(restored.kv_get("cf", b"survivor").expect("get"), Some(b"present".to_vec()));
+        let restored =
+            RocksKv::open(&dest, &["cf"]).expect("checkpoint still opens after source is gone");
+        assert_eq!(
+            restored.kv_get("cf", b"survivor").expect("get"),
+            Some(b"present".to_vec())
+        );
         let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    /// Every file under `dir` (SST, WAL, MANIFEST, ...) as one byte string.
+    fn all_bytes(dir: &std::path::Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).expect("read dir").flatten() {
+            let p = e.path();
+            if p.is_file() {
+                out.extend(std::fs::read(&p).expect("read file"));
+            }
+        }
+        out
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// L9-WP15 (review): after the keyring is re-wrapped under a KEK, no file of the store still
+    /// holds an old clear tenant key. Negative control: before the re-wrap the scan finds it, so
+    /// the scan sees through whatever compression RocksDB applies.
+    #[test]
+    fn rewrapping_leaves_no_clear_tenant_key_in_any_file() {
+        use crate::{cf, MemoryDagStore, ALL_CFS};
+        use mem_core::MemoryNode;
+        let dir = temp_dir("kek-purge");
+        let clear_hex;
+        {
+            let kv = RocksKv::open(&dir, ALL_CFS).expect("open");
+            let s = MemoryDagStore::<MemoryNode>::new_encrypted(Box::new(kv));
+            let mut n = crate::tests::node("before the kek");
+            n.repo = "r1".into();
+            s.put_node(&n).expect("put");
+        }
+        {
+            // Reopen and flush so the clear key sits in an SST file, as on a real disk.
+            let kv = RocksKv::open(&dir, ALL_CFS).expect("reopen");
+            let raw = kv.kv_get(cf::KEYS, b"r1").expect("get").expect("entry");
+            let e: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+            clear_hex = e["key"].as_str().expect("clear key").to_string();
+            kv.kv_purge_overwritten(cf::KEYS).expect("flush");
+        }
+        assert!(
+            contains(&all_bytes(&dir), clear_hex.as_bytes()),
+            "negative control: the clear key is on disk before the re-wrap"
+        );
+        {
+            let kv = RocksKv::open(&dir, ALL_CFS).expect("reopen");
+            let s = MemoryDagStore::<MemoryNode>::new_auto_with_kek(
+                Box::new(kv),
+                Some(zeroize::Zeroizing::new({
+                    let mut k = [0u8; 32];
+                    getrandom::getrandom(&mut k).expect("os rng");
+                    k
+                })),
+            )
+            .expect("open with kek");
+            assert!(s.has_kek());
+        }
+        assert!(
+            !contains(&all_bytes(&dir), clear_hex.as_bytes()),
+            "a clear tenant key survived the re-wrap in a store file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
