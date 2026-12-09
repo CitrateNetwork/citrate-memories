@@ -369,9 +369,9 @@ mod verify {
 }
 
 #[cfg(feature = "server")]
-pub use verify::{AuthError, ConnectClaims, OidcVerifier, Principal};
-#[cfg(feature = "server")]
 pub use verify::{mint_connect_token, verify_connect_token};
+#[cfg(feature = "server")]
+pub use verify::{AuthError, ConnectClaims, OidcVerifier, Principal};
 
 #[cfg(test)]
 mod tests {
@@ -416,7 +416,10 @@ mod tests {
         // MEM-B-008: the scope/tenants attenuation survives the round-trip (it used
         // to be silently dropped at verify).
         assert_eq!(claims.scope.as_deref(), Some("read,propose"));
-        assert_eq!(claims.tenants.as_deref(), Some(&["citrate-landing".to_string()][..]));
+        assert_eq!(
+            claims.tenants.as_deref(),
+            Some(&["citrate-landing".to_string()][..])
+        );
         // PBA-L3c-032: the org binding survives the round-trip too.
         assert_eq!(claims.org.as_deref(), Some("citrate-federation"));
         // a different secret rejects it
@@ -428,7 +431,8 @@ mod tests {
     fn expired_connect_token_is_rejected() {
         let secret = "s";
         // minted well in the past (beyond jsonwebtoken's default 60s leeway)
-        let token = mint_connect_token(secret, "org", "u", None, &[], now_secs() - 1000, 1).unwrap();
+        let token =
+            mint_connect_token(secret, "org", "u", None, &[], now_secs() - 1000, 1).unwrap();
         assert!(verify_connect_token(secret, &token).is_err());
     }
 
@@ -444,9 +448,17 @@ mod tests {
     #[test]
     fn owner_grant_is_wildcard_rw_and_verifies() {
         let sk = signing_key_from_seed("seed");
-        let g = mint_grant(&sk, "https://auth.citrate.ai", &membership(Role::OrgOwner, vec![]), 1000, 60_000);
+        let g = mint_grant(
+            &sk,
+            "https://auth.citrate.ai",
+            &membership(Role::OrgOwner, vec![]),
+            1000,
+            60_000,
+        );
         g.verify_signature().expect("minted grant must verify");
-        assert!(g.check("repo:citrate-chain/memory", mem_authz::Op::Write, 1500).is_ok());
+        assert!(g
+            .check("repo:citrate-chain/memory", mem_authz::Op::Write, 1500)
+            .is_ok());
         assert!(g.check("anything", mem_authz::Op::Read, 1500).is_ok());
     }
 
@@ -455,18 +467,32 @@ mod tests {
         let sk = signing_key_from_seed("seed");
         let m = membership(
             Role::ReadOnly,
-            vec![Scope { resource_id: "citrate-chain".into(), can_read: true, can_write: true }],
+            vec![Scope {
+                resource_id: "citrate-chain".into(),
+                can_read: true,
+                can_write: true,
+            }],
         );
         let g = mint_grant(&sk, "iss", &m, 1000, 60_000);
         // bare tenant name in the scope is normalized to the route resource id
-        assert!(g.check("repo:citrate-chain/memory", mem_authz::Op::Read, 1500).is_ok());
-        assert!(g.check("repo:citrate-chain/memory", mem_authz::Op::Write, 1500).is_err());
+        assert!(g
+            .check("repo:citrate-chain/memory", mem_authz::Op::Read, 1500)
+            .is_ok());
+        assert!(g
+            .check("repo:citrate-chain/memory", mem_authz::Op::Write, 1500)
+            .is_err());
     }
 
     #[test]
     fn expired_grant_is_rejected() {
         let sk = signing_key_from_seed("seed");
-        let g = mint_grant(&sk, "iss", &membership(Role::OrgOwner, vec![]), 1000, 60_000);
+        let g = mint_grant(
+            &sk,
+            "iss",
+            &membership(Role::OrgOwner, vec![]),
+            1000,
+            60_000,
+        );
         assert!(g.check("*", mem_authz::Op::Read, 1000 + 60_001).is_err());
     }
 }

@@ -154,14 +154,19 @@ impl ByomLimits {
             return None;
         }
         *n += 1;
-        Some(InflightGuard { map: self.inflight.clone(), sub: sub.to_string() })
+        Some(InflightGuard {
+            map: self.inflight.clone(),
+            sub: sub.to_string(),
+        })
     }
 
     /// Spend `calls` from `sub`'s bucket at `now_ms`; `false` (and nothing spent)
     /// if the bucket cannot cover them.
     fn try_spend(&self, sub: &str, calls: usize, now_ms: u64) -> bool {
         let mut buckets = lock(&self.buckets);
-        let (tokens, last) = buckets.entry(sub.to_string()).or_insert((BYOM_BURST_CALLS, now_ms));
+        let (tokens, last) = buckets
+            .entry(sub.to_string())
+            .or_insert((BYOM_BURST_CALLS, now_ms));
         let elapsed_s = now_ms.saturating_sub(*last) as f64 / 1000.0;
         *tokens = (*tokens + elapsed_s * BYOM_REFILL_PER_SEC).min(BYOM_BURST_CALLS);
         *last = now_ms;
@@ -313,19 +318,17 @@ fn authenticate(app: &AppState, headers: &HeaderMap) -> Result<String, ApiError>
 fn jit_provision(app: &AppState, principal: &Principal, org: &str) -> Option<Membership> {
     let path = app.team_allowlist_path.as_ref()?;
     let allow = TeamAllowlist::load_or_empty(path.as_str());
-    let entry = allow
-        .match_identity(
-            principal.email.as_deref(),
-            principal.email_verified,
-            principal.wallet_address.as_deref(),
-        )?
-        .clone();
+    let grant = allow.grant_for(
+        principal.email.as_deref(),
+        principal.email_verified,
+        principal.wallet_address.as_deref(),
+    )?;
 
     let mut control = wlock(&app.control);
     // Re-check under the write lock: a concurrent request may have provisioned
     // this same principal between the read miss and here.
     if control.membership(&principal.sub, org).is_none() {
-        control.upsert_membership_full(&principal.sub, org, entry.role, entry.scopes.clone());
+        control.upsert_membership_full(&principal.sub, org, grant.role, grant.scopes.clone());
         if let Err(e) = control.save(app.control_path.as_str()) {
             eprintln!(
                 "mem-gateway: JIT membership persist failed for sub={} ({e}); refusing to grant",
@@ -334,8 +337,8 @@ fn jit_provision(app: &AppState, principal: &Principal, org: &str) -> Option<Mem
             return None;
         }
         eprintln!(
-            "mem-gateway: JIT-provisioned membership sub={} org={} role={:?} (team allowlist)",
-            principal.sub, org, entry.role
+            "mem-gateway: JIT-provisioned membership sub={} org={} role={:?} (team allowlist, {:?} rule)",
+            principal.sub, org, grant.role, grant.source
         );
     }
     control.membership(&principal.sub, org).cloned()
@@ -821,8 +824,14 @@ async fn verify(
     // this route serializes — and the verdict derived from them — are filtered to
     // the tenants the caller may read, exactly as `/neighbors` does. `gate()` here
     // left MEM-B-007 half-fixed: /verify returned cross-tenant neighbour content.
-    let (_sub, grant) =
-        gate_with_grant(&app, &headers, &org, &repo_resource(&repo), Op::Read, "verify")?;
+    let (_sub, grant) = gate_with_grant(
+        &app,
+        &headers,
+        &org,
+        &repo_resource(&repo),
+        Op::Read,
+        "verify",
+    )?;
     let rc = recaller(&app);
     // MEM-B-007: resolve within the authorized tenant — a prefix of a node in
     // another tenant reads as 404 (was a cross-tenant IDOR returning its content).
@@ -1196,8 +1205,16 @@ async fn connect_token(
     // days + no scope, i.e. a long-lived full-org bearer credential.
     const TTL_SECS: usize = 15 * 60; // 15 minutes
     let now_secs = (now_ms() / 1000) as usize;
-    let token = mint_connect_token(secret, app.org_id.as_str(), &sub, Some("read"), &[], now_secs, TTL_SECS)
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "mint failed"))?;
+    let token = mint_connect_token(
+        secret,
+        app.org_id.as_str(),
+        &sub,
+        Some("read"),
+        &[],
+        now_secs,
+        TTL_SECS,
+    )
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "mint failed"))?;
     Ok(Json(json!({
         "connect_token": token,
         "sub": sub,
@@ -1321,17 +1338,26 @@ async fn byom(
         .filter(|l| {
             serde_json::from_str::<Value>(l)
                 .ok()
-                .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(|m| m == "tools/call"))
+                .and_then(|v| {
+                    v.get("method")
+                        .and_then(|m| m.as_str())
+                        .map(|m| m == "tools/call")
+                })
                 .unwrap_or(true) // unparseable lines count (fail closed)
         })
         .count();
     if !app.byom_limits.try_spend(&sub, calls, now_ms()) {
-        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "BYOM call budget exhausted; retry later"));
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "BYOM call budget exhausted; retry later",
+        ));
     }
-    let inflight = app
-        .byom_limits
-        .try_enter(&sub)
-        .ok_or_else(|| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many concurrent BYOM requests for this principal"))?;
+    let inflight = app.byom_limits.try_enter(&sub).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent BYOM requests for this principal",
+        )
+    })?;
     let permit = app
         .byom_limits
         .slots
@@ -1460,7 +1486,12 @@ mod byom_attenuation_tests {
                 .is_ok(),
             "precondition: owner membership can write before attenuation"
         );
-        let claims = ConnectClaims { sub: "owner-1".into(), scope: Some("read".into()), tenants: None, org: None };
+        let claims = ConnectClaims {
+            sub: "owner-1".into(),
+            scope: Some("read".into()),
+            tenants: None,
+            org: None,
+        };
         let att = attenuate_grant(&grant, &claims, &sk);
         assert!(
             att.check("repo:citrate-chain/memory", Op::Read, now)
@@ -1506,7 +1537,12 @@ mod byom_attenuation_tests {
         let sk = signing_key_from_seed("seed");
         let now = now_ms();
         let grant = mint_grant(&sk, "iss", &owner_membership(), now, GRANT_TTL_MS);
-        let claims = ConnectClaims { sub: "owner-1".into(), scope: None, tenants: None, org: None };
+        let claims = ConnectClaims {
+            sub: "owner-1".into(),
+            scope: None,
+            tenants: None,
+            org: None,
+        };
         let att = attenuate_grant(&grant, &claims, &sk);
         assert!(att.check("repo:x/memory", Op::Read, now).is_ok());
         assert!(

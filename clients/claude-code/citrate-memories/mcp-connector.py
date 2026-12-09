@@ -10,6 +10,13 @@ Memories gateway and writes the reply back. It has two modes:
            PKCE login, and stores a rotating refresh token under ~/.citrate/.
            Run this ONCE:  python3 mcp-connector.py login
 
+  login --device
+           Headless sign-in (RFC 8628 device authorization grant) for a server,
+           container, or SSH session with no local browser. Prints a link and a
+           short code; open the link on any device (laptop, phone), enter the
+           code, and sign in. This process polls until you finish, then stores
+           the same credential as the browser login.
+
   (default) MCP stdio bridge. For every JSON-RPC line your agent sends, this
            mints a fresh id_token from your stored refresh token and POSTs the
            line to the gateway's MCP endpoint:
@@ -92,11 +99,16 @@ def _jwt_payload(token):
         return {}
 
 
-def _discover():
-    """Fetch the OIDC discovery document for the authorize/token endpoints."""
+def _discovery_doc():
+    """Fetch the issuer's OIDC discovery document."""
     url = f"{ISSUER}/.well-known/openid-configuration"
     with urllib.request.urlopen(url, timeout=TIMEOUT) as r:
-        d = json.loads(r.read().decode("utf-8"))
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _discover():
+    """The authorize/token endpoints from discovery."""
+    d = _discovery_doc()
     return d["authorization_endpoint"], d["token_endpoint"]
 
 
@@ -109,6 +121,22 @@ def _post_form(url, fields):
     )
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def _post_form_any(url, fields):
+    """POST a form and return (status, json_body) WITHOUT raising on an HTTP
+    error status: OAuth reports device-flow progress as 400 + {"error": ...}."""
+    try:
+        return 200, _post_form(url, fields)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            body = {"error": "http_error", "error_description": raw[:300]}
+        if not isinstance(body, dict):
+            body = {"error": "http_error"}
+        return e.code, body
 
 
 def _save_auth(obj):
@@ -224,6 +252,12 @@ def do_login():
         _log(f"token exchange failed: {e}")
         return 2
 
+    return _store_login(tok)
+
+
+def _store_login(tok):
+    """Persist a successful token response. Shared by the browser and device
+    logins, so both leave the identical credential file and refresh semantics."""
     id_token = tok.get("id_token")
     if not id_token:
         _log("no id_token in the token response — cannot continue.")
@@ -250,6 +284,112 @@ def do_login():
              "the session expires.")
     _log("You can now use Citrate Memories from your agent — no token to paste.")
     return 0
+
+
+# --------------------------------------------------------------------------
+# login --device — RFC 8628 device authorization grant (headless hosts)
+# --------------------------------------------------------------------------
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+# RFC 8628 section 3.2: default polling interval when the server sends none.
+DEFAULT_DEVICE_INTERVAL = 5
+# RFC 8628 section 3.5: on slow_down the interval grows by 5 seconds.
+SLOW_DOWN_STEP = 5
+
+
+class DeviceFlowError(Exception):
+    """The device flow ended without a token (denied, expired, or refused)."""
+
+
+def poll_device_token(token_ep, device_code, interval, expires_in,
+                      post=None, sleep=time.sleep, clock=time.monotonic):
+    """Poll the token endpoint until the user approves (RFC 8628 sections 3.4, 3.5).
+
+    Returns the token response dict. Raises DeviceFlowError on access_denied,
+    expired_token, any other OAuth error, or when `expires_in` runs out.
+      - authorization_pending: keep polling at the current interval
+      - slow_down: add 5 s to the interval for this and every later poll
+      - a transport failure (network blip): back off like slow_down and retry;
+        the code's own deadline still bounds the loop
+    `post`, `sleep`, and `clock` are injectable so the state machine is testable
+    without a network or real time.
+    """
+    post = post or _post_form_any
+    interval = max(1, int(interval or DEFAULT_DEVICE_INTERVAL))
+    deadline = clock() + max(1, int(expires_in or 600))
+    fields = {"grant_type": DEVICE_GRANT, "device_code": device_code, "client_id": CLIENT_ID}
+    expired = "the code expired before sign-in finished; run `login --device` again"
+    while True:
+        if clock() + interval > deadline:
+            raise DeviceFlowError(expired)
+        sleep(interval)
+        try:
+            status, body = post(token_ep, fields)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            _log(f"could not reach the token endpoint ({e}); retrying")
+            interval += SLOW_DOWN_STEP
+            continue
+        if not isinstance(body, dict):
+            body = {}
+        if status == 200 and "error" not in body:
+            return body
+        err = body.get("error")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += SLOW_DOWN_STEP
+            continue
+        if err == "access_denied":
+            raise DeviceFlowError("sign-in was declined on the approval page")
+        if err == "expired_token":
+            raise DeviceFlowError(expired)
+        desc = body.get("error_description", "")
+        raise DeviceFlowError(f"token endpoint refused the device code: {err or status} {desc}".strip())
+
+
+def do_device_login():
+    try:
+        disco = _discovery_doc()
+    except Exception as e:
+        _log(f"cannot reach identity discovery at {ISSUER} ({e})")
+        return 2
+    device_ep = disco.get("device_authorization_endpoint")
+    token_ep = disco.get("token_endpoint")
+    if not device_ep or not token_ep:
+        _log(f"{ISSUER} does not advertise a device_authorization_endpoint, so device "
+             "sign-in is not available there. Run `login` on a machine with a browser.")
+        return 2
+    grants = disco.get("grant_types_supported")
+    if isinstance(grants, list) and DEVICE_GRANT not in grants:
+        _log(f"{ISSUER} does not list the device_code grant in grant_types_supported, "
+             "so device sign-in is not available there.")
+        return 2
+
+    try:
+        status, dev = _post_form_any(device_ep, {"client_id": CLIENT_ID, "scope": SCOPE})
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        _log(f"device authorization request failed: {e}")
+        return 2
+    if status != 200 or not dev.get("device_code") or not dev.get("user_code"):
+        _log(f"device authorization request failed: HTTP {status} "
+             f"{dev.get('error', '')} {dev.get('error_description', '')}".rstrip())
+        return 2
+
+    uri = dev.get("verification_uri") or dev.get("verification_url") or ""
+    complete = dev.get("verification_uri_complete") or ""
+    expires_in = int(dev.get("expires_in") or 600)
+    print("\nTo sign in to Citrate Memories, open this link on any device:\n\n"
+          f"    {uri}\n\n"
+          f"and enter the code:  {dev['user_code']}\n", file=sys.stderr, flush=True)
+    if complete:
+        print(f"(or open {complete} to skip typing the code)\n", file=sys.stderr, flush=True)
+    _log(f"waiting for you to finish signing in (the code expires in {max(1, expires_in // 60)} min)...")
+
+    try:
+        tok = poll_device_token(token_ep, dev["device_code"], dev.get("interval"), expires_in)
+    except DeviceFlowError as e:
+        _log(str(e))
+        return 2
+    return _store_login(tok)
 
 
 # --------------------------------------------------------------------------
@@ -299,6 +439,8 @@ def _resolve_auth():
     if auth and (auth.get("refresh_token") or auth.get("id_token")):
         return lambda: _fresh_id_token(auth)
     _log("not signed in. Run:  python3 " + os.path.basename(__file__) + " login")
+    _log("(no browser on this machine? use:  python3 " + os.path.basename(__file__)
+         + " login --device)")
     _log("(or set MEM_CONNECT_TOKEN + MEM_USER_SUB for the legacy connect-token flow.)")
     sys.exit(2)
 
@@ -371,6 +513,8 @@ def do_bridge():
 def main():
     args = sys.argv[1:]
     if args and args[0] in ("login", "--login", "auth"):
+        if "--device" in args[1:]:
+            return do_device_login()
         return do_login()
     if args and args[0] in ("-h", "--help", "help"):
         print(__doc__)

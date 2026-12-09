@@ -12,6 +12,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { OIDC_PUBLIC } from "@/lib/auth/config";
 import { oidcEndpoints } from "@/lib/auth/discovery";
+import { RETURN_KEY, safeReturnPath } from "@/lib/auth/return-to";
 
 const VERIFIER_KEY = "memrizz.auth.oidc.verifier";
 const STATE_KEY = "memrizz.auth.oidc.state";
@@ -66,7 +67,9 @@ export function CallbackClient() {
         if (!set.ok) throw new Error("session cookie could not be set");
         sessionStorage.removeItem(VERIFIER_KEY);
         sessionStorage.removeItem(STATE_KEY);
-        location.replace("/");
+        const returnTo = safeReturnPath(sessionStorage.getItem(RETURN_KEY));
+        sessionStorage.removeItem(RETURN_KEY);
+        location.replace(returnTo);
       } catch (e) {
         setError((e as Error).message);
       }
