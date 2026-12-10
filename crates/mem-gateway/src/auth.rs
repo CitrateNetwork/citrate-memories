@@ -713,5 +713,28 @@ mod tests {
                 );
             }
         }
+
+        /// The soak key sitting (2026-12-10, `ceremony_kind` soak) minted the identity ML-DSA-65
+        /// token key. Source: `identity.pq_pin` of the sitting's outputs file (POST-import sha256
+        /// baeb62b99b77c92d78b72b88ea59296efe4f9664bd98d937ef21bcc4159c81af). The gateway pins
+        /// exactly that key: its kid, one key, 1952 bytes, SHA-256 of the key bytes.
+        #[test]
+        fn cv_the_build_pins_the_soak_sitting_identity_key() {
+            use sha2::Digest as _;
+            let v = OidcVerifier::from_jwks(ISS, AUD, &jwks()).unwrap();
+            assert!(v.pq_pinned(), "the production pin parses");
+            let pin = crate::identity_pq_pin::IDENTITY_PQ_PIN;
+            let (kid, key) = pin.split_once(':').expect("<kid>:<base64url key>");
+            assert_eq!(kid, "citrate-soak-pq-a1058a139f423782");
+            assert!(!key.contains(','), "one key, no rotation successor");
+            let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(key)
+                .expect("base64url");
+            assert_eq!(key.len(), 1952);
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(&key)),
+                "a1058a139f423782aaa0ec14de950aba445a3dc7096c0023f3e00cb494fd8068"
+            );
+        }
     }
 }
