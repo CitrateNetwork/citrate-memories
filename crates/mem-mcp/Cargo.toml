@@ -34,6 +34,8 @@ interprocess = "2"
 # connects to is a SHA-256 over the socket path and a 32-byte nonce. sha2 is
 # already in the tree (Cargo.lock).
 sha2 = "0.10"
+# L9-WP15: the keyring KEK is held wiped on drop (already in the lockfile).
+zeroize = "1"
 
 # The store key file is opened without following a link and checked for owner and mode.
 [target.'cfg(unix)'.dependencies]
