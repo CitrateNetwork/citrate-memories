@@ -94,8 +94,13 @@ pub struct Envelope {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct KeyringEntry {
     pub gen: u32,
-    /// Hex-encoded 32-byte master key; `None` after a shred.
+    /// Hex-encoded 32-byte master key; `None` after a shred, and `None` on disk when the store
+    /// has a KEK (the key is then in `wrapped`).
     pub key: Option<String>,
+    /// L9-WP15: the key wrapped under the store's external KEK (`kek` module), hex. Absent in
+    /// stores without a KEK and in entries written before it; both `None` means shredded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped: Option<String>,
 }
 
 impl KeyringEntry {
