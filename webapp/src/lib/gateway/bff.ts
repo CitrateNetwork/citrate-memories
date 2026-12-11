@@ -6,7 +6,7 @@
  * right HTTP status. No route talks to the gateway without passing through here.
  */
 import "server-only";
-import { requireOwner, tokenFromRequest } from "@/lib/auth/session";
+import { pqSigFromRequest, requireOwner, tokenFromRequest } from "@/lib/auth/session";
 import { checkRateLimit, clientIp } from "@/lib/api/ratelimit";
 import { GatewayError, type GatewayCaller } from "./client";
 
@@ -75,7 +75,7 @@ export async function withCaller<T>(
     return json({ error: "rate_limited" }, 429, rl.retryAfter ? { "retry-after": String(rl.retryAfter) } : {});
   }
 
-  const caller: GatewayCaller = { sub, token: tokenFromRequest(req) };
+  const caller: GatewayCaller = { sub, token: tokenFromRequest(req), pqSig: pqSigFromRequest(req) };
   try {
     const data = await fn(caller);
     return json(data);

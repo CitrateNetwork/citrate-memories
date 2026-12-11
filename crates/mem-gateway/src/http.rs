@@ -270,6 +270,15 @@ fn wlock<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 // Auth + authorization
 // --------------------------------------------------------------------------
 
+/// CONSUMER-VERIFIERS: the identity token's detached ML-DSA-65 half (`<protected>.<signature>`),
+/// forwarded next to the bearer by the webapp BFF (citrate-identity #80 service-to-service form).
+pub const PQ_SIG_HEADER: &str = "x-citrate-pq-sig";
+
+fn pq_sig(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(PQ_SIG_HEADER)?.to_str().ok()?.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 fn bearer(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     raw.strip_prefix("Bearer ")
@@ -285,8 +294,13 @@ fn authenticate_principal(app: &AppState, headers: &HeaderMap) -> Result<Princip
     if let Some(oidc) = &app.oidc {
         let token = bearer(headers).ok_or_else(|| unauthorized("missing bearer token"))?;
         return oidc
-            .verify_principal(&token)
-            .map_err(|_| unauthorized("token rejected"));
+            .verify_principal(&token, pq_sig(headers).as_deref())
+            .map_err(|e| match e {
+                crate::auth::AuthError::PqNotPinned => {
+                    unauthorized("this gateway build pins no identity ML-DSA-65 key")
+                }
+                _ => unauthorized("token rejected"),
+            });
     }
     if app.allow_dev_auth {
         return headers
@@ -1252,7 +1266,7 @@ async fn byom(
     let cred = match app
         .oidc
         .as_ref()
-        .and_then(|o| o.verify_principal(&token).ok())
+        .and_then(|o| o.verify_principal(&token, pq_sig(&headers).as_deref()).ok())
     {
         Some(p) => Cred::Oidc(p),
         None => {

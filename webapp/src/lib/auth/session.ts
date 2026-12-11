@@ -4,18 +4,21 @@
  * `verifySession(req)` is the ONLY identity check API routes / server actions
  * call. It returns a normalized {@link AuthSession} regardless of the concrete
  * issuer:
- *  - `oidc`  — verify a Citrate-issued JWT against the authority's JWKS (jose),
- *    checking issuer + audience, then read the (provisional) sub + wallet claims.
+ *  - `oidc`  — verify a Citrate-issued identity token: BOTH its RS256 half
+ *    (authority JWKS) and its detached ML-DSA-65 half (key pinned in this build;
+ *    CONSUMER-VERIFIERS), checking issuer + audience + expiry, then read the
+ *    (provisional) sub + wallet claims.
  *  - `mock`  — dev only: decode an unsigned mock token / dev header. `required:false`
  *    so the app runs locally without an authority.
  *  - `privy` — optional: dynamically imported so no Privy code is referenced
  *    unless explicitly selected.
  *
- * Data source (Rule 11): the Bearer JWT verified against the configured JWKS.
+ * Data source (Rule 11): the Bearer JWT (+ X-Citrate-PQ-Sig) or the httpOnly
+ * cookies, verified against the configured JWKS (RSA) and the pinned ML-DSA-65 key.
  * Org resolution happens AFTER this, in the gateway control-plane (PLANSET/07).
  */
-import { createRemoteJWKSet, jwtVerify } from "jose";
-import { ID_COOKIE, cookieValue } from "./cookies";
+import { ID_COOKIE, cookieValue, looksLikePqSig, pqSigFromCookies } from "./cookies";
+import { identityConfig, logIdentityRefusal, verifyIdentityToken } from "./identity-token";
 import { parseKycStatus, parseEntitlement } from "./entitlement";
 import type { AuthSession } from "./types";
 
@@ -84,15 +87,23 @@ function bearer(req: Request): string | null {
   return tokenFromRequest(req);
 }
 
-// --- OIDC (real authority) --------------------------------------------------
-
-let jwks: ReturnType<typeof createRemoteJWKSet> | null = null;
-function jwkSet() {
-  const url = process.env.OIDC_JWKS_URL;
-  if (!url) throw new Error("OIDC_JWKS_URL is not set");
-  if (!jwks) jwks = createRemoteJWKSet(new URL(url));
-  return jwks;
+/**
+ * The detached ML-DSA-65 signature that goes with `tokenFromRequest`'s token, from
+ * the SAME transport: `X-Citrate-PQ-Sig` for a Bearer caller, the two httpOnly
+ * halves for the cookie transport. A Bearer token never borrows the cookie
+ * signature. Null when absent. The BFF forwards it to mem-gateway, which requires
+ * it next to the bearer.
+ */
+export function pqSigFromRequest(req: Request): string | null {
+  const header = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
+  if (header) {
+    const sig = req.headers.get("x-citrate-pq-sig");
+    return looksLikePqSig(sig) ? sig : null;
+  }
+  return pqSigFromCookies(req);
 }
+
+// --- OIDC (real authority) --------------------------------------------------
 
 let warnedOidcConfig = false;
 
@@ -101,43 +112,36 @@ let warnedOidcConfig = false;
  * `undefined` to `jwtVerify` — when an env is unset that claim is NOT checked,
  * so any token signed by a key in the configured JWKS would be accepted
  * regardless of which relying party it was minted for (auth.citrate.ai is a
- * shared authority across the federation). We require both and fail closed
- * (reject every token, loudly) when either is missing.
+ * shared authority across the federation). We require both (and the JWKS URL)
+ * and fail closed (reject every token, loudly) when any is missing.
  */
-function requiredOidcConfig(): { issuer: string; audience: string } | null {
-  const issuer = process.env.OIDC_ISSUER;
-  const audience = process.env.OIDC_AUDIENCE;
-  if (!issuer || !audience) return null;
-  return { issuer, audience };
-}
 
 async function verifyOidc(req: Request): Promise<AuthSession> {
   const token = bearer(req);
   if (!token) return { required: true, authenticated: false };
-  const cfg = requiredOidcConfig();
+  const cfg = identityConfig();
   if (!cfg) {
     if (!warnedOidcConfig) {
       warnedOidcConfig = true;
       console.error(
-        "[auth] OIDC_ISSUER and OIDC_AUDIENCE must both be set in oidc mode; " +
+        "[auth] OIDC_ISSUER, OIDC_AUDIENCE and OIDC_JWKS_URL must all be set in oidc mode; " +
           "refusing all tokens until configured (fail closed, FUA-EXPLORER-01). " +
           "A token minted for a different relying party must never be accepted here.",
       );
     }
     return { required: true, authenticated: false };
   }
+  let claims: Record<string, unknown>;
   try {
-    const { payload } = await jwtVerify(token, jwkSet(), {
-      issuer: cfg.issuer,
-      audience: cfg.audience,
-    });
-    const sub = payload[claimSub()] as string | undefined;
-    const walletAddress = (payload[claimWallet()] as string | undefined)?.toLowerCase();
-    const claims = payload as Record<string, unknown>;
-    return { required: true, authenticated: Boolean(sub), sub, walletAddress, ...emailClaims(claims), kycStatus: parseKycStatus(claims), entitlement: parseEntitlement(claims) };
-  } catch {
+    // CONSUMER-VERIFIERS: RS256 AND the pinned ML-DSA-65 half, then iss/aud/exp.
+    claims = await verifyIdentityToken(token, pqSigFromRequest(req), cfg);
+  } catch (e) {
+    logIdentityRefusal("session", e);
     return { required: true, authenticated: false };
   }
+  const sub = claims[claimSub()] as string | undefined;
+  const walletAddress = (claims[claimWallet()] as string | undefined)?.toLowerCase();
+  return { required: true, authenticated: Boolean(sub), sub, walletAddress, ...emailClaims(claims), kycStatus: parseKycStatus(claims), entitlement: parseEntitlement(claims) };
 }
 
 // --- Mock issuer (dev) ------------------------------------------------------

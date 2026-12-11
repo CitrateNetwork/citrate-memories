@@ -13,6 +13,17 @@ export const ID_COOKIE = "citrate_oidc_id";
 /** httpOnly cookie carrying the authority access token (logout/userinfo). */
 export const ACCESS_COOKIE = "citrate_oidc_access";
 
+/**
+ * CONSUMER-VERIFIERS: the id_token's detached ML-DSA-65 signature
+ * (`citrate_pq_sig`, `<protected>.<signature>`, ~4.5 KB base64url) is over the
+ * 4096-byte single-cookie limit, so it rides in two httpOnly cookies with the
+ * id cookie's attributes and lifetime. verifySession needs both halves.
+ */
+export const PQ_COOKIE_0 = "citrate_oidc_pq_0";
+export const PQ_COOKIE_1 = "citrate_oidc_pq_1";
+/** Upper bound on a detached ML-DSA-65 entry (3309-byte signature is 4412 chars). */
+const PQ_SIG_MAX = 6144;
+
 /** Loose JWT shape check (three base64url segments, bounded size). */
 export function looksLikeJwt(token: string): boolean {
   return (
@@ -67,4 +78,40 @@ export function serializeAuthCookie(name: string, value: string, maxAge: number)
 export function clearAuthCookie(name: string): string {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
   return `${name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${secure}`;
+}
+
+/** Shape check for a detached ML-DSA-65 entry: `<protected>.<signature>`, base64url, bounded. */
+export function looksLikePqSig(sig: unknown): sig is string {
+  return (
+    typeof sig === "string" &&
+    sig.length > 0 &&
+    sig.length <= PQ_SIG_MAX &&
+    /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(sig)
+  );
+}
+
+/** Split the detached signature into the two cookie halves. */
+export function splitPqSig(sig: string): [string, string] {
+  const mid = Math.ceil(sig.length / 2);
+  return [sig.slice(0, mid), sig.slice(mid)];
+}
+
+/** Set-Cookie headers for both halves (same attributes as the id cookie). */
+export function pqSigCookies(sig: string, maxAge: number): string[] {
+  const [a, b] = splitPqSig(sig);
+  return [serializeAuthCookie(PQ_COOKIE_0, a, maxAge), serializeAuthCookie(PQ_COOKIE_1, b, maxAge)];
+}
+
+/** Clear both halves (wherever the id cookie is cleared). */
+export function clearPqSigCookies(): string[] {
+  return [clearAuthCookie(PQ_COOKIE_0), clearAuthCookie(PQ_COOKIE_1)];
+}
+
+/** Rejoin the detached signature from the request cookies; null if either half is missing. */
+export function pqSigFromCookies(req: Request): string | null {
+  const a = cookieValue(req, PQ_COOKIE_0);
+  const b = cookieValue(req, PQ_COOKIE_1);
+  if (!a || !b) return null;
+  const sig = a + b;
+  return looksLikePqSig(sig) ? sig : null;
 }

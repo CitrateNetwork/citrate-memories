@@ -133,6 +133,28 @@ mod verify {
         Token(String),
         #[error("no key matches token kid")]
         NoMatchingKey,
+        /// CONSUMER-VERIFIERS: this build pins no identity ML-DSA-65 key, so every token is
+        /// refused (`crate::identity_pq_pin::IDENTITY_PQ_PIN` is empty).
+        #[error("this build pins no identity ML-DSA-65 key; every identity token is refused")]
+        PqNotPinned,
+        /// CONSUMER-VERIFIERS: the ML-DSA-65 half is missing, malformed, from an unpinned key, or
+        /// does not verify (no RSA-only path).
+        #[error("the identity token's ML-DSA-65 half is missing or does not verify")]
+        PqRejected,
+    }
+
+    /// The smallest RSA modulus an identity key may have (identity #80: RSA-3072).
+    pub const RSA_MIN_BITS: usize = 3072;
+
+    fn rsa_modulus_bits(n_b64url: &str) -> usize {
+        use base64::Engine as _;
+        let Ok(n) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n_b64url) else {
+            return 0;
+        };
+        match n.iter().position(|b| *b != 0) {
+            None => 0,
+            Some(i) => (n.len() - i - 1) * 8 + (8 - n[i].leading_zeros() as usize),
+        }
     }
 
     #[derive(Debug, Deserialize)]
@@ -177,16 +199,44 @@ mod verify {
 
     /// Verifies RS256 id_tokens against a fixed JWKS (no startup network fetch by
     /// design — rotate by redeploying the file).
+    ///
+    /// CONSUMER-VERIFIERS: every token must also carry its ML-DSA-65 half, verified under the
+    /// identity key pinned in this build (`pins`); RSA keys under 3072 bits are not loaded.
     pub struct OidcVerifier {
         issuer: String,
         audience: String,
+        pins: Result<citrate_pqc::jws::PqPinSet, citrate_pqc::jws::JwsError>,
         by_kid: HashMap<String, DecodingKey>,
         // Keys with no `kid` — tried when a token carries no/unknown kid.
         anonymous: Vec<DecodingKey>,
     }
 
     impl OidcVerifier {
+        /// The production verifier: the RSA keys from `jwks_json` and the identity ML-DSA-65 pin
+        /// compiled into this build. An empty pin still builds (so the gateway starts and says
+        /// why), but every token is then refused with [`AuthError::PqNotPinned`].
         pub fn from_jwks(issuer: &str, audience: &str, jwks_json: &str) -> Result<Self, AuthError> {
+            Self::from_jwks_and_pin(
+                issuer,
+                audience,
+                jwks_json,
+                crate::identity_pq_pin::IDENTITY_PQ_PIN,
+            )
+        }
+
+        /// Whether this build pins an identity ML-DSA-65 key (for the startup log).
+        pub fn pq_pinned(&self) -> bool {
+            self.pins.is_ok()
+        }
+
+        /// As [`Self::from_jwks`], with an explicit pin string (tests; production passes the
+        /// compiled constant).
+        pub fn from_jwks_and_pin(
+            issuer: &str,
+            audience: &str,
+            jwks_json: &str,
+            pin: &str,
+        ) -> Result<Self, AuthError> {
             let set: JwkSet =
                 serde_json::from_str(jwks_json).map_err(|e| AuthError::Jwks(e.to_string()))?;
             let mut by_kid = HashMap::new();
@@ -199,6 +249,10 @@ mod verify {
                     (Some(n), Some(e)) => (n, e),
                     _ => continue,
                 };
+                // CONSUMER-VERIFIERS: identity signs with RSA-3072; a smaller key is not loaded.
+                if rsa_modulus_bits(n) < RSA_MIN_BITS {
+                    continue;
+                }
                 let key = DecodingKey::from_rsa_components(n, e)
                     .map_err(|e| AuthError::Jwks(e.to_string()))?;
                 match k.kid {
@@ -214,6 +268,7 @@ mod verify {
             Ok(OidcVerifier {
                 issuer: issuer.to_string(),
                 audience: audience.to_string(),
+                pins: citrate_pqc::jws::PqPinSet::parse(pin),
                 by_kid,
                 anonymous,
             })
@@ -227,16 +282,42 @@ mod verify {
             v
         }
 
-        /// Verify a bearer token, returning the `sub` on success.
-        pub fn verify(&self, token: &str) -> Result<String, AuthError> {
-            self.verify_principal(token).map(|p| p.sub)
+        /// Verify a bearer token and its ML-DSA-65 half, returning the `sub` on success.
+        pub fn verify(&self, token: &str, pq_sig: Option<&str>) -> Result<String, AuthError> {
+            self.verify_principal(token, pq_sig).map(|p| p.sub)
         }
 
         /// Verify a bearer token, returning the full [`Principal`] (sub plus the
         /// email/wallet claims used for JIT provisioning) on success. Same
         /// verification as [`verify`] — RS256 pinned, issuer + audience + expiry
         /// enforced; the extra claims are read only after the signature checks out.
-        pub fn verify_principal(&self, token: &str) -> Result<Principal, AuthError> {
+        ///
+        /// CONSUMER-VERIFIERS: `pq_sig` (header `X-Citrate-PQ-Sig`) is the token's detached
+        /// ML-DSA-65 half; it must verify under the pinned identity key, and the RS256 checks run
+        /// on the same token in the same call. Missing, unpinned or failing: refused.
+        pub fn verify_principal(
+            &self,
+            token: &str,
+            pq_sig: Option<&str>,
+        ) -> Result<Principal, AuthError> {
+            use citrate_pqc::jws::{verify_dual_compact, JwsError};
+            let pins = match &self.pins {
+                Ok(p) => p,
+                Err(JwsError::NotPinned) => return Err(AuthError::PqNotPinned),
+                Err(_) => return Err(AuthError::PqRejected),
+            };
+            let pq_sig = pq_sig.ok_or(AuthError::PqRejected)?;
+            let mut rs256_err = None;
+            verify_dual_compact(token, pq_sig, pins, |t| {
+                self.verify_rs256(t).map_err(|e| rs256_err = Some(e))
+            })
+            .map(|v| v.claims)
+            .map_err(|_| rs256_err.unwrap_or(AuthError::PqRejected))
+        }
+
+        /// The RS256 half (the pre-CONSUMER-VERIFIERS checks); only reached through
+        /// [`Self::verify_principal`].
+        fn verify_rs256(&self, token: &str) -> Result<Principal, AuthError> {
             let header = decode_header(token).map_err(|e| AuthError::Token(e.to_string()))?;
             let validation = self.validation();
 
@@ -494,5 +575,143 @@ mod tests {
             60_000,
         );
         assert!(g.check("*", mem_authz::Op::Read, 1000 + 60_001).is_err());
+    }
+
+    // ---- CONSUMER-VERIFIERS (owner R3.5/R6.1/R7.7): dual-signed identity id_tokens ----
+
+    #[cfg(feature = "server")]
+    mod cv {
+        use super::*;
+        use base64::Engine as _;
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+
+        const ISS: &str = "https://auth.citrate.ai";
+        const AUD: &str = "memrizz";
+        const PQ_KID: &str = "citrate-pq-test-1";
+        /// A 2048-bit public modulus (below the RSA-3072 floor).
+        const N_2048: &str = "tVzTISbU07XYc0TV4rl8C_Ub7dTZxHPqLJeUEC5_dn7FWEfT-79EhD_R6wVERQ6MZs7kfW_1CkGUV5HZTER6LWU2MeiaTnOMozjTXpoC8zGp5R3W1KSA80GQxZsn-YI-gKYG-SiElpzBEwbhYGjW6HlWLrP8CeYeBaE49lmYf_zbErdGA1QD26AO3NRH4DCZos64Tuk-1fCvJiNkPaAkwowl_cmmH9dmmusHkZ0XENr8Fx7PQji_PTzpQdobBOlAaMbnSPUomQiAWi0tc-6CzGyMhPt0hbQqexF5fD1zvbr5jrp9SmF_3CeDJegjhcKQ_RjvSNV5OigGYtLZ-YO7yw";
+
+        fn b64() -> base64::engine::GeneralPurpose {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+        }
+
+        fn jwks() -> String {
+            let n = include_str!("testdata/oidc_test_rsa3072.n").trim();
+            serde_json::json!({"keys": [{"kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa-1", "n": n, "e": "AQAB"}]}).to_string()
+        }
+
+        fn pq_key(seed: u8) -> (citrate_pqc::sig::PqSigningKey, Vec<u8>) {
+            citrate_pqc::sig::PqSigningKey::from_seed(
+                citrate_pqc::sig::PqSigAlg::MlDsa65,
+                &[seed; 32],
+            )
+            .unwrap()
+        }
+
+        fn pin() -> String {
+            format!("{PQ_KID}:{}", b64().encode(pq_key(0x5a).1))
+        }
+
+        fn verifier() -> OidcVerifier {
+            OidcVerifier::from_jwks_and_pin(ISS, AUD, &jwks(), &pin()).unwrap()
+        }
+
+        fn id_token(sub: &str) -> String {
+            let mut h = Header::new(Algorithm::RS256);
+            h.kid = Some("rsa-1".into());
+            h.typ = Some("JWT".into());
+            let claims =
+                serde_json::json!({"iss": ISS, "aud": AUD, "sub": sub, "exp": now_secs() + 600});
+            let key = EncodingKey::from_rsa_pem(include_bytes!("testdata/oidc_test_rsa3072.pem"))
+                .unwrap();
+            encode(&h, &claims, &key).unwrap()
+        }
+
+        fn pq(token: &str, seed: u8) -> String {
+            citrate_pqc::jws::cosign_compact(token, PQ_KID, &pq_key(seed).0, &mut rand_core::OsRng)
+                .unwrap()
+        }
+
+        #[test]
+        fn cv_a_dual_signed_token_verifies() {
+            let t = id_token("user-1");
+            let p = verifier()
+                .verify_principal(&t, Some(&pq(&t, 0x5a)))
+                .unwrap();
+            assert_eq!(p.sub, "user-1");
+            assert_eq!(
+                verifier().verify(&t, Some(&pq(&t, 0x5a))).unwrap(),
+                "user-1"
+            );
+        }
+
+        #[test]
+        fn cv_a_token_without_its_ml_dsa_half_is_refused() {
+            let t = id_token("user-1");
+            assert!(matches!(
+                verifier().verify_principal(&t, None),
+                Err(AuthError::PqRejected)
+            ));
+            assert!(matches!(
+                verifier().verify_principal(&t, Some("")),
+                Err(AuthError::PqRejected)
+            ));
+        }
+
+        #[test]
+        fn cv_an_unpinned_or_mismatched_ml_dsa_half_is_refused() {
+            let t = id_token("user-1");
+            assert!(verifier()
+                .verify_principal(&t, Some(&pq(&t, 0x77)))
+                .is_err());
+            let other = id_token("attacker");
+            assert!(verifier()
+                .verify_principal(&other, Some(&pq(&t, 0x5a)))
+                .is_err());
+        }
+
+        #[test]
+        fn cv_an_empty_pin_refuses_every_token() {
+            let v = OidcVerifier::from_jwks_and_pin(ISS, AUD, &jwks(), "").unwrap();
+            assert!(!v.pq_pinned());
+            let t = id_token("user-1");
+            assert!(matches!(
+                v.verify_principal(&t, Some(&pq(&t, 0x5a))),
+                Err(AuthError::PqNotPinned)
+            ));
+        }
+
+        #[test]
+        fn cv_the_rs256_half_is_still_required() {
+            let t = id_token("user-1");
+            let mut parts: Vec<String> = t.split('.').map(String::from).collect();
+            let mut sig = b64().decode(&parts[2]).unwrap();
+            sig[0] ^= 1;
+            parts[2] = b64().encode(sig);
+            let forged = parts.join(".");
+            assert!(verifier()
+                .verify_principal(&forged, Some(&pq(&forged, 0x5a)))
+                .is_err());
+        }
+
+        #[test]
+        fn cv_rsa_keys_under_3072_bits_are_not_loaded() {
+            let small = serde_json::json!({"keys": [{"kty": "RSA", "kid": "rsa-1", "n": N_2048, "e": "AQAB"}]}).to_string();
+            assert!(matches!(
+                OidcVerifier::from_jwks_and_pin(ISS, AUD, &small, &pin()),
+                Err(AuthError::NoKeys)
+            ));
+        }
+
+        #[test]
+        fn cv_the_production_pin_is_empty_or_valid() {
+            let v = OidcVerifier::from_jwks(ISS, AUD, &jwks()).unwrap();
+            if !v.pq_pinned() {
+                assert!(
+                    crate::identity_pq_pin::IDENTITY_PQ_PIN.trim().is_empty(),
+                    "a non-empty pin must parse"
+                );
+            }
+        }
     }
 }

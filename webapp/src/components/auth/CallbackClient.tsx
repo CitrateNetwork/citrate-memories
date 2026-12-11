@@ -54,13 +54,16 @@ export function CallbackClient() {
         });
         if (!res.ok) throw new Error("token exchange failed");
         const tok = await res.json();
-        const idToken = tok.id_token || tok.access_token;
+        // CONSUMER-VERIFIERS: only the id_token (never the access token in its place),
+        // with its detached ML-DSA-65 half; the server refuses a token without it.
+        const idToken = tok.id_token;
         if (!idToken) throw new Error("no id_token in response");
         const set = await fetch("/api/auth/session", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             id_token: idToken,
+            citrate_pq_sig: tok.citrate_pq_sig,
             access_token: tok.access_token || undefined,
           }),
         });

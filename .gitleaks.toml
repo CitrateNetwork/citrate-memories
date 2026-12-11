@@ -7,12 +7,19 @@ title = "citrate-memories gitleaks"
 [extend]
 useDefault = true
 
-[allowlist]
+[[allowlists]]
 description = "Test-only fixtures and documented placeholders (no real credentials)"
 paths = [
+  # CONSUMER-VERIFIERS: citrate-pqc golden/jws-dual-v1.json vendored as a test fixture: a
+  # dual-signed TEST id_token (public halves only, keys discarded at generation), which the
+  # default jwt rule matches. Exact path, no wildcard; every other rule still runs elsewhere.
+  '''^webapp/src/lib/auth/__fixtures__/jws-dual-v1\.json$''',
   # Throwaway 2048-bit RSA key used ONLY under #[cfg(test)] to sign JWTs in the
   # OIDC verifier unit tests (crates/mem-gateway/src/oidc.rs). Not a credential.
   '''crates/mem-gateway/src/testdata/oidc_test_rsa\.pem''',
+  # CONSUMER-VERIFIERS: throwaway RSA-3072 key used ONLY under #[cfg(test)] to sign
+  # dual-signed test id_tokens for auth::OidcVerifier (identity #80 RSA floor). Not a credential.
+  '''crates/mem-gateway/src/testdata/oidc_test_rsa3072\.pem''',
   # Chain-state ingest test fixture: recorded on-chain block data (public
   # Ethereum-style addresses / tx hashes for chain 40204). Not secrets.
   '''crates/mem-ingest/tests/fixtures/40204\.json''',
@@ -24,3 +31,14 @@ regexes = [
   # False positive: a doc comment about L2-normalised embedding vectors.
   '''L2-normalised''',
 ]
+
+[[allowlists]]
+description = "Crate name libcrux-sha3 in Cargo.lock dependency lists (same entry as citrate-chain #616/#628)"
+# CONSUMER-VERIFIERS: mem-gateway takes citrate-pqc (`jws`), which brings libcrux-ml-dsa. In
+# Cargo.lock its dependency array lists "libcrux-secrets 0.0.x" (a key-like name) right above
+# "libcrux-sha3", and the generic-api-key rule reads the crate name libcrux-sha3 as the secret.
+# Only that rule, and only a secret that is exactly this crate name, is allowed; every other
+# value next to a key-like name is still reported, in every file.
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = ['''^libcrux-sha3$''']

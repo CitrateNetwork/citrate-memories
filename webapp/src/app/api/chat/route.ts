@@ -5,7 +5,7 @@ import {
   streamText,
   type UIMessage,
 } from "ai";
-import { requireOwner, tokenFromRequest } from "@/lib/auth/session";
+import { pqSigFromRequest, requireOwner, tokenFromRequest } from "@/lib/auth/session";
 import { checkRateLimit, checkWindowLimit } from "@/lib/api/ratelimit";
 import { asUIMessages, MAX_CHAT_BODY_BYTES, sanitizeChatMessages } from "@/lib/ai/chat-input";
 import { gateway, GatewayError, type GatewayCaller } from "@/lib/gateway/client";
@@ -94,7 +94,7 @@ export async function POST(req: Request): Promise<Response> {
   const org = typeof parsed.org === "string" ? parsed.org : undefined;
   const tenant = typeof parsed.tenant === "string" ? parsed.tenant : undefined;
 
-  const caller: GatewayCaller = { sub, token: tokenFromRequest(req) };
+  const caller: GatewayCaller = { sub, token: tokenFromRequest(req), pqSig: pqSigFromRequest(req) };
   const theOrg = org || "citrate-federation";
   const lastUser = [...messages].reverse().find((m) => m.role === "user");
   const question = lastUser ? textOf(lastUser) : "";

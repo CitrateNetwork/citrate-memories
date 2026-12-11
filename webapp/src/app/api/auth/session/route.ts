@@ -5,10 +5,13 @@
  * `/auth/callback` page exchanges the auth code for tokens, POSTs them here, and
  * we set httpOnly + SameSite=Strict cookies that page script can never read. The
  * cookie is *transport*, not *trust* — every protected route still re-verifies it
- * against the authority JWKS via `verifySession` (see session.ts). So this route
- * intentionally does NOT trust the token it stores; it only shape-checks it.
+ * via `verifySession` (see session.ts). CONSUMER-VERIFIERS: in oidc mode this route
+ * now also VERIFIES the token before storing it (RS256 under the authority JWKS AND
+ * the detached ML-DSA-65 `citrate_pq_sig` under the pinned key, then iss/aud/exp);
+ * a missing or failing half is a 401 with no cookie. The signature is stored in two
+ * httpOnly halves next to the id cookie.
  *
- *  - POST   { id_token, access_token? } → set the httpOnly session cookies.
+ *  - POST   { id_token, citrate_pq_sig, access_token? } → set the httpOnly session cookies.
  *  - GET                                → the verified session (for UI state).
  *  - DELETE                             → clear the cookies (server-side logout).
  *
@@ -21,7 +24,10 @@ import {
   decodeJwtPayload,
   serializeAuthCookie,
   clearAuthCookie,
+  pqSigCookies,
+  clearPqSigCookies,
 } from "@/lib/auth/cookies";
+import { identityConfig, logIdentityRefusal, verifyIdentityToken } from "@/lib/auth/identity-token";
 import { resolveServerAuthMode } from "@/lib/auth/session";
 import { verifySession } from "@/lib/auth/session";
 import { checkSameOriginJson } from "@/lib/security/same-origin";
@@ -57,7 +63,7 @@ export async function POST(req: Request): Promise<Response> {
   // PBA-L3c-031: login-CSRF — only our own page may set the session cookie.
   const guard = checkSameOriginJson(req);
   if (!guard.ok) return Response.json({ error: guard.error }, { status: guard.status });
-  let body: { id_token?: unknown; access_token?: unknown };
+  let body: { id_token?: unknown; citrate_pq_sig?: unknown; access_token?: unknown };
   try {
     body = (await req.json()) as typeof body;
   } catch {
@@ -74,8 +80,24 @@ export async function POST(req: Request): Promise<Response> {
     return Response.json({ error: "token already expired" }, { status: 400 });
   }
 
+  // CONSUMER-VERIFIERS: outside mock dev (unsigned mock credentials), verify BOTH
+  // halves and the claims before any cookie is set.
+  const pqSig = typeof body.citrate_pq_sig === "string" ? body.citrate_pq_sig : null;
+  const verifying = resolveServerAuthMode() !== "mock";
+  if (verifying) {
+    const cfg = identityConfig();
+    try {
+      if (!cfg) throw new Error("identity verification is not configured");
+      await verifyIdentityToken(idToken, pqSig, cfg);
+    } catch (e) {
+      logIdentityRefusal("session-establish", e);
+      return Response.json({ error: "identity token refused" }, { status: 401 });
+    }
+  }
+
   const headers = new Headers({ "content-type": "application/json" });
   headers.append("set-cookie", serializeAuthCookie(ID_COOKIE, idToken, maxAge));
+  if (verifying) for (const c of pqSigCookies(pqSig as string, maxAge)) headers.append("set-cookie", c);
   if (accessToken && looksLikeJwt(accessToken)) {
     headers.append("set-cookie", serializeAuthCookie(ACCESS_COOKIE, accessToken, maxAge));
   }
@@ -97,5 +119,6 @@ export async function DELETE(): Promise<Response> {
   const headers = new Headers({ "content-type": "application/json" });
   headers.append("set-cookie", clearAuthCookie(ID_COOKIE));
   headers.append("set-cookie", clearAuthCookie(ACCESS_COOKIE));
+  for (const c of clearPqSigCookies()) headers.append("set-cookie", c);
   return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
 }
