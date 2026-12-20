@@ -1,7 +1,7 @@
 ---
 title: Citrate Memories — Team Access (entitlement, allowlist, agent setup)
 created: 2026-09-28
-updated: 2026-12-08
+updated: 2026-12-19
 branch: feat/connect-portal
 author: Larry Klosowski (with Claude Opus 4.8; 2026-12-08 update with Claude Opus 5.5)
 status: active
@@ -154,7 +154,13 @@ They never touch a terminal. Either:
   `http://127.0.0.1:3000/auth/callback` loopback redirect) and stores the refresh
   token under `~/.citrate/memories-auth.json` (0600). In bridge mode it refreshes
   an id_token as needed and POSTs each MCP JSON-RPC line to `/mcp/u/:sub` with
-  `Authorization: Bearer <id_token>`.
+  `Authorization: Bearer <id_token>` and `X-Citrate-PQ-Sig: <citrate_pq_sig>`.
+  The second header is the id_token's detached ML-DSA-65 signature, which
+  `auth.citrate.ai` returns next to every id_token (code, refresh and device
+  grants). The gateway refuses an identity token without it, so the connector
+  stores the pair together and replaces both on refresh. A credential file from
+  before 2026-12-19 has no signature; the connector refreshes it on first use, no
+  new login needed while the refresh token is valid.
 - **Gateway** (`crates/mem-gateway`): the OIDC verifier reads `email` /
   `email_verified` / `wallet_address` in addition to `sub`; `gate()` (REST) and
   `byom()` (`/mcp/u/:sub`) both **JIT-provision** an unprovisioned caller from the

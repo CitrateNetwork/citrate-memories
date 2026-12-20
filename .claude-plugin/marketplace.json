@@ -12,7 +12,7 @@
     {
       "name": "citrate-memories",
       "description": "Query the Citrate federation's shared knowledge DAG from your agent: recall, search, neighbors, verify, as_of. Sign in once at the identity layer (no key to paste); entitlement follows your email.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": {
         "name": "Citrate Inc.",
         "email": "team@citrate.ai"
