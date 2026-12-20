@@ -26,3 +26,7 @@ transformer = ["mem-index/transformer"]
 [[example]]
 name = "query"
 required-features = ["rocksdb"]
+
+[[example]]
+name = "read_cost"
+required-features = ["rocksdb"]

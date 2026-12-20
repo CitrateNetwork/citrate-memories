@@ -10,8 +10,13 @@
 //! the Derived index is, and every item carries its trust tier + source pointer so
 //! the caller can judge how much to trust it (provenance-carrying recall).
 //!
-//! v1 scans the tenant on each call (linear over `all_nodes`). Fast enough at the
-//! current scale (~8k nodes); a per-tenant index/CF is a later refinement.
+//! Every per-request path costs the TENANT it asks about, not the store: nodes
+//! come from the store's tenant index (`tenant_nodes`), edges from per-node
+//! seeks (`out_edges`/`in_edges`), and id prefixes from a key seek. Nothing here
+//! may call `all_nodes`/`all_edges` per request — on a federation-sized store
+//! that is a decode of every node and edge for every question asked (it once
+//! made a 284-node tenant take 96 s to recall). `detect_store_embedding_model`
+//! is the one whole-store scan left, and it runs once at server start.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -193,11 +198,12 @@ pub fn detect_embedding_model(
     store: &MemoryDagStore<MemoryNode>,
     repo: &str,
 ) -> Result<Option<String>, StoreError> {
-    Ok(store
-        .all_nodes()?
-        .into_iter()
-        .find(|n| n.repo == repo && n.embedding.is_some())
-        .and_then(|n| n.embedding.map(|v| v.model)))
+    for id in store.tenant_node_ids(repo)? {
+        if let Some(model) = store.get_node(&id)?.and_then(|n| n.embedding).map(|v| v.model) {
+            return Ok(Some(model));
+        }
+    }
+    Ok(None)
 }
 
 /// Store-wide variant of [`detect_embedding_model`]: the embedding model of the
@@ -216,8 +222,9 @@ pub fn detect_store_embedding_model(
 /// One cached per-tenant HNSW index plus the store state it was built from.
 struct CachedTenantIndex {
     watermark: Option<Watermark>,
-    /// Global node count at build time — catches Asserted-plane writes, which
-    /// land without bumping the ingest watermark.
+    /// The tenant's node count at build time — catches Asserted-plane writes,
+    /// which land without bumping the ingest watermark. Per tenant, so a write
+    /// to one repo does not throw away every other repo's index.
     node_count: usize,
     /// Tenant size at build (incl. nodes without embeddings), for `total_in_tenant`.
     tenant_total: usize,
@@ -229,7 +236,7 @@ struct CachedTenantIndex {
 /// ANN index is itself a full scan, so it only pays off amortised: build once
 /// per (tenant, store-state), then every later query skips both the tenant
 /// scan and the brute-force pass. An entry is invalidated when the repo's
-/// ingest watermark or the global node count changes.
+/// ingest watermark or its own node count changes.
 #[derive(Default)]
 pub struct TenantIndexCache {
     entries: Mutex<HashMap<String, CachedTenantIndex>>,
@@ -371,9 +378,11 @@ impl<'a> Recall<'a> {
         &self,
         repo: &str,
     ) -> Result<(Vec<MemoryNode>, HashMap<ContentHash, String>), StoreError> {
-        let all = self.store.all_nodes()?;
-        let in_flight = self.in_flight_map(repo, &all)?;
-        let nodes = all
+        // The tenant's own nodes, id-sorted — the same set and order a scan of the
+        // whole store filtered by repo yields, for the cost of the tenant alone.
+        let tenant = self.store.tenant_nodes(repo)?;
+        let in_flight = self.in_flight_map(repo, &tenant)?;
+        let nodes = tenant
             .into_iter()
             .filter(|n| {
                 n.repo == repo
@@ -400,6 +409,10 @@ impl<'a> Recall<'a> {
         repo: &str,
         all: &[MemoryNode],
     ) -> Result<HashMap<ContentHash, String>, StoreError> {
+        // No branch node, no in-flight layer: skip the spine walk entirely.
+        if !all.iter().any(|n| n.repo == repo && n.kind == NodeKind::Branch) {
+            return Ok(HashMap::new());
+        }
         let reachable = self.canonical_reachable(repo, all)?;
         let mut map = HashMap::new();
         // Active branches first so a live branch's name wins the label over an archived
@@ -446,18 +459,16 @@ impl<'a> Recall<'a> {
             Some(id) => *id,
             None => return Ok(HashSet::new()),
         };
-        let mut parents: HashMap<ContentHash, Vec<ContentHash>> = HashMap::new();
-        for e in self.store.all_edges()? {
-            if matches!(e.kind, mem_core::EdgeKind::TemporalNext | mem_core::EdgeKind::MergeParent) {
-                parents.entry(e.from).or_default().push(e.to);
-            }
-        }
+        // Walk the spine from the head, one seek per commit reached: the cost is
+        // this tenant's history, not every edge in the store.
         let mut reachable = HashSet::new();
         let mut stack = vec![head_id];
         while let Some(id) = stack.pop() {
             if reachable.insert(id) {
-                if let Some(ps) = parents.get(&id) {
-                    stack.extend(ps.iter().copied());
+                for e in self.store.out_edges(&id)? {
+                    if matches!(e.kind, mem_core::EdgeKind::TemporalNext | mem_core::EdgeKind::MergeParent) {
+                        stack.push(e.to);
+                    }
                 }
             }
         }
@@ -552,7 +563,7 @@ impl<'a> Recall<'a> {
         budget: usize,
     ) -> Result<RecallResult, StoreError> {
         let watermark = self.watermark(repo);
-        let node_count = self.store.node_count()?;
+        let node_count = self.store.tenant_node_count(repo)?;
         let (index, total) = cache.get_or_build(repo, &watermark, node_count, || {
             let nodes = self.tenant_nodes(repo)?;
             let mut index = HnswIndex::new();
@@ -699,7 +710,17 @@ impl<'a> Recall<'a> {
 
         // Coarse: cosine shortlist across the readable candidate tenants.
         let mut shortlist: Vec<(f32, MemoryNode)> = Vec::new();
-        for n in self.store.all_nodes()? {
+        // Only the candidate tenants are read (each at most once).
+        let candidates: std::collections::BTreeSet<&str> = candidate_repos
+            .iter()
+            .map(String::as_str)
+            .filter(|r| *r != anchor.repo)
+            .collect();
+        let mut pool = Vec::new();
+        for repo in candidates {
+            pool.extend(self.store.tenant_nodes(repo)?);
+        }
+        for n in pool {
             if n.repo == anchor.repo || !candidate_repos.contains(&n.repo) || is_reference(&n) {
                 continue;
             }
@@ -752,7 +773,16 @@ impl<'a> Recall<'a> {
     /// other tenants neither match nor make the prefix ambiguous, so the answer
     /// is independent of what exists in tenants the caller cannot read.
     pub fn resolve_prefix_in(&self, repo: &str, prefix: &str) -> Result<Option<ContentHash>, StoreError> {
-        self.resolve_prefix_where(prefix, |n| n.repo == repo)
+        // Answered from the tenant's id list alone: no node is read or decoded.
+        let mut hits = self
+            .store
+            .tenant_node_ids(repo)?
+            .into_iter()
+            .filter(|id| id.to_hex().starts_with(prefix));
+        match (hits.next(), hits.next()) {
+            (Some(id), None) => Ok(Some(id)),
+            _ => Ok(None), // none, or ambiguous
+        }
     }
 
     /// Resolve a prefix among the nodes `visible` admits (e.g. the tenants a
@@ -762,18 +792,19 @@ impl<'a> Recall<'a> {
         prefix: &str,
         visible: impl Fn(&MemoryNode) -> bool,
     ) -> Result<Option<ContentHash>, StoreError> {
+        // Candidates come from a key seek on the prefix; only they are loaded, so
+        // `visible` is asked about the handful of nodes sharing the prefix rather
+        // than about every node in the store.
         let mut found: Option<ContentHash> = None;
-        for n in self.store.all_nodes()? {
+        for id in self.store.node_ids_with_hex_prefix(prefix)? {
+            let Some(n) = self.store.get_node(&id)? else { continue };
             if !visible(&n) {
                 continue;
             }
-            let id = n.compute_id();
-            if id.to_hex().starts_with(prefix) {
-                if found.is_some() {
-                    return Ok(None); // ambiguous
-                }
-                found = Some(id);
+            if found.is_some() {
+                return Ok(None); // ambiguous
             }
+            found = Some(id);
         }
         Ok(found)
     }
@@ -1741,5 +1772,210 @@ mod tests {
         assert!(v.superseded_by.is_empty());
         assert_eq!(r.verify(&target.compute_id()).unwrap().expect("exists").refuted_by.len(), 3, "blind verify unchanged");
         assert!(r.verify_readable(&ghost.compute_id(), |_| true).unwrap().is_none());
+    }
+
+    // ---- read cost: every per-request path costs the tenant, not the store ----
+
+    fn plain_node(repo: &str, subject: &str, valid_from: Timestamp, kind: NodeKind) -> MemoryNode {
+        let mut n = node(repo, subject, valid_from);
+        n.kind = kind;
+        n
+    }
+
+    fn branch_node(repo: &str, name: &str, tip: &str) -> MemoryNode {
+        let mut b = node(repo, &format!("{name}@{tip}"), 150);
+        b.kind = NodeKind::Branch;
+        b.source_ref = SourceRef::DagNative { key: format!("branch:{name}") };
+        b.embedding = None;
+        b
+    }
+
+    fn set_watermark(s: &MemoryDagStore<MemoryNode>, repo: &str, head: &str) {
+        let wm = format!(r#"{{"repo":"{repo}","head":"{head}","head_count":3,"ingested_at_ms":1}}"#);
+        s.put_meta(repo, format!("derived_watermark:{repo}").as_bytes(), wm.as_bytes()).unwrap();
+    }
+
+    /// Two tenants, each with a three-commit spine (head `c3`), a branch holding
+    /// one merged and one unmerged commit, and a doc. Returns the store (over a
+    /// scan-counting backend when asked) and tenant `a`'s nodes by title.
+    fn spine_store(counted: bool) -> (MemoryDagStore<MemoryNode>, std::sync::Arc<AtomicUsize>, HashMap<String, MemoryNode>) {
+        let kv = mem_store::kv::ScanCountingKv::new(InMemoryKv::new());
+        let scans = kv.full_scans_handle();
+        let s = if counted {
+            MemoryDagStore::new(Box::new(kv))
+        } else {
+            MemoryDagStore::new(Box::new(InMemoryKv::new()))
+        };
+        let mut by_title = HashMap::new();
+        for repo in ["a", "b"] {
+            let c1 = node(repo, "c1", 100);
+            let c2 = node(repo, "c2", 200);
+            let c3 = node(repo, "c3", 300);
+            let wip = node(repo, "wip", 400);
+            let doc = plain_node(repo, "design doc about storage", 250, NodeKind::Doc);
+            let branch = branch_node(repo, "feat/x", "wip");
+            let edges = vec![
+                plain_edge(&c3, &c2, EdgeKind::TemporalNext, false),
+                plain_edge(&c2, &c1, EdgeKind::TemporalNext, false),
+                plain_edge(&wip, &c2, EdgeKind::TemporalNext, false),
+                plain_edge(&branch, &wip, EdgeKind::BranchContains, false),
+                plain_edge(&branch, &c2, EdgeKind::BranchContains, false),
+                plain_edge(&doc, &c1, EdgeKind::References, true),
+            ];
+            let nodes = vec![c1, c2, c3, wip, doc, branch];
+            s.commit(&nodes, &edges).unwrap();
+            set_watermark(&s, repo, "c3");
+            if repo == "a" {
+                for n in nodes {
+                    by_title.insert(String::from_utf8_lossy(&n.content).to_string(), n);
+                }
+            }
+        }
+        (s, scans, by_title)
+    }
+
+    fn titles(r: &RecallResult) -> Vec<String> {
+        r.items.iter().map(|i| i.title.clone()).collect()
+    }
+
+    /// The canonical set is decided by walking the spine from the watermark head:
+    /// a commit a branch holds is in-flight unless that walk reaches it.
+    #[test]
+    fn spine_walk_separates_merged_from_in_flight() {
+        let (s, _, _) = spine_store(false);
+        let canonical = Recall::new(&s).storyline("a", 10).unwrap();
+        assert_eq!(titles(&canonical), vec!["c3", "design doc about storage", "c2", "c1"]);
+        assert_eq!(canonical.total_in_tenant, 4, "the unmerged commit and the branch node are not counted");
+        assert!(canonical.items.iter().all(|i| i.in_flight_branch.is_none()));
+
+        let wide = Recall::new(&s).with_in_flight(true).storyline("a", 10).unwrap();
+        assert_eq!(titles(&wide), vec!["wip", "c3", "design doc about storage", "c2", "c1"]);
+        let label = |t: &str| wide.items.iter().find(|i| i.title == t).unwrap().in_flight_branch.clone();
+        assert_eq!(label("wip").as_deref(), Some("feat/x"));
+        assert_eq!(label("c2"), None, "a merged commit a branch still holds is canonical");
+    }
+
+    /// Without a watermark head nothing is provably merged, so every commit a
+    /// branch holds stays in-flight (fail closed), exactly as before.
+    #[test]
+    fn no_watermark_head_keeps_branch_commits_in_flight() {
+        let c1 = node("r", "c1", 100);
+        let c2 = node("r", "c2", 200);
+        let branch = branch_node("r", "feat/y", "c2");
+        let s = MemoryDagStore::new(Box::new(InMemoryKv::new()));
+        s.commit(
+            &[c1.clone(), c2.clone(), branch.clone()],
+            &[
+                plain_edge(&c2, &c1, EdgeKind::TemporalNext, false),
+                plain_edge(&branch, &c2, EdgeKind::BranchContains, false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(titles(&Recall::new(&s).storyline("r", 10).unwrap()), vec!["c1"]);
+        // A head the store has no commit for proves nothing either.
+        set_watermark(&s, "r", "not-ingested");
+        assert_eq!(titles(&Recall::new(&s).storyline("r", 10).unwrap()), vec!["c1"]);
+    }
+
+    #[test]
+    fn warm_read_paths_never_scan_the_whole_store() {
+        let (s, scans, n) = spine_store(true);
+        s.warm_tenant_index().unwrap();
+        let before = scans.load(Ordering::Relaxed);
+        assert_eq!(before, 1, "the tenant-index build is the only scan");
+
+        let cache = Arc::new(TenantIndexCache::new());
+        let id = |t: &str| n[t].compute_id();
+        let c2_prefix = id("c2").to_hex()[..11].to_string();
+
+        let story = Recall::new(&s).storyline("a", 10).unwrap();
+        assert_eq!(story.items.len(), 4);
+        assert_eq!(Recall::new(&s).with_in_flight(true).storyline("a", 10).unwrap().items.len(), 5);
+        assert!(!Recall::new(&s).search("a", "storage design", 3).unwrap().items.is_empty());
+        assert!(!Recall::new(&s).with_in_flight(true).search("a", "wip", 3).unwrap().items.is_empty());
+        for _ in 0..2 {
+            let r = Recall::new(&s).with_index_cache(Arc::clone(&cache)).search("a", "storage design", 3).unwrap();
+            assert_eq!(r.total_in_tenant, 4);
+        }
+        assert_eq!((cache.builds(), cache.hits()), (1, 1));
+        assert_eq!(Recall::new(&s).as_of("a", 250, 10).unwrap().items.len(), 3);
+        assert_eq!(Recall::new(&s).resolve_prefix_in("a", &c2_prefix).unwrap(), Some(id("c2")));
+        assert_eq!(Recall::new(&s).resolve_prefix_in("b", &c2_prefix).unwrap(), None);
+        assert_eq!(Recall::new(&s).resolve_prefix(&c2_prefix).unwrap(), Some(id("c2")));
+        assert_eq!(Recall::new(&s).resolve_prefix_where(&c2_prefix, |m| m.repo == "b").unwrap(), None);
+        assert_eq!(Recall::new(&s).neighbors(&id("c2"), 10).unwrap().len(), 4);
+        assert_eq!(Recall::new(&s).neighbors_readable(&id("c2"), 10, |t| t == "a").unwrap().len(), 4);
+        assert!(Recall::new(&s).verify(&id("c1")).unwrap().unwrap().is_trustworthy());
+        assert!(Recall::new(&s).verify_readable(&id("c1"), |_| true).unwrap().is_some());
+        let critique = Recall::new(&s).critique(&story, 10).unwrap();
+        assert!(critique.gaps.iter().any(|g| matches!(g, Gap::AdjacentProposal(_))));
+        let analogues = Recall::new(&s).analogies(&id("c2"), &["a".to_string(), "b".to_string()], 3).unwrap();
+        assert!(!analogues.is_empty() && analogues.iter().all(|c| c.item.repo == "b"));
+        assert!(detect_embedding_model(&s, "a").unwrap().is_some());
+        assert_eq!(detect_embedding_model(&s, "absent").unwrap(), None);
+
+        assert_eq!(
+            scans.load(Ordering::Relaxed),
+            before,
+            "no read path may scan a whole column family once the tenant index is built"
+        );
+    }
+
+    /// A short prefix resolves by the same rule as a full scan: exactly one
+    /// VISIBLE match, odd or even length, and a foreign node never interferes.
+    #[test]
+    fn resolve_prefix_matches_a_full_scan_reference() {
+        let nodes: Vec<MemoryNode> = (0..120)
+            .map(|i| node(if i % 3 == 0 { "b" } else { "a" }, &format!("subject {i}"), i as Timestamp))
+            .collect();
+        let s = store_with(&nodes);
+        let r = Recall::new(&s);
+        let reference = |prefix: &str, visible: &dyn Fn(&MemoryNode) -> bool| -> Option<ContentHash> {
+            let hits: Vec<ContentHash> = nodes
+                .iter()
+                .filter(|n| visible(n))
+                .map(|n| n.compute_id())
+                .filter(|id| id.to_hex().starts_with(prefix))
+                .collect();
+            if hits.len() == 1 { Some(hits[0]) } else { None }
+        };
+        for n in &nodes {
+            let hex = n.compute_id().to_hex();
+            for len in [1usize, 2, 3, 4, 5, 9, 12, 64] {
+                let p = &hex[..len];
+                assert_eq!(r.resolve_prefix(p).unwrap(), reference(p, &|_| true), "blind {p}");
+                assert_eq!(r.resolve_prefix_in("a", p).unwrap(), reference(p, &|m| m.repo == "a"), "in a {p}");
+                assert_eq!(
+                    r.resolve_prefix_where(p, |m| m.repo == "b").unwrap(),
+                    reference(p, &|m| m.repo == "b"),
+                    "where b {p}"
+                );
+            }
+        }
+        assert_eq!(r.resolve_prefix_in("a", "not-hex").unwrap(), None);
+        assert_eq!(r.resolve_prefix("not-hex").unwrap(), None);
+    }
+
+    /// The search index of one tenant survives a write to another tenant, and is
+    /// rebuilt when its own tenant gains a node (even with no watermark change).
+    #[test]
+    fn search_cache_is_invalidated_per_tenant() {
+        let s = store_with(&[node("a", "rocksdb storage durability", 1), node("b", "ghostdag consensus", 2)]);
+        let cache = Arc::new(TenantIndexCache::new());
+        let search = |repo: &str| {
+            Recall::new(&s).with_index_cache(Arc::clone(&cache)).search(repo, "storage", 5).unwrap()
+        };
+        assert_eq!(search("a").total_in_tenant, 1);
+        assert_eq!(cache.builds(), 1);
+
+        s.put_node(&node("b", "another repo entirely", 3)).unwrap();
+        assert_eq!(search("a").total_in_tenant, 1);
+        assert_eq!(cache.builds(), 1, "a write to tenant b leaves tenant a's index alone");
+
+        s.put_node(&node("a", "storage compaction", 4)).unwrap();
+        let r = search("a");
+        assert_eq!(r.total_in_tenant, 2);
+        assert_eq!(cache.builds(), 2, "tenant a's own write rebuilds its index");
+        assert!(r.items.iter().any(|i| i.title == "storage compaction"), "the new node is findable");
     }
 }

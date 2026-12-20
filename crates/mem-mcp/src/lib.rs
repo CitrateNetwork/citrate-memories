@@ -674,9 +674,9 @@ impl<'a> MemoryMcpServer<'a> {
         }
         // R3 grant intersection: candidates come only from readable tenants.
         let mut candidate_repos: BTreeSet<String> = BTreeSet::new();
-        for n in self.store.all_nodes().map_err(store_err)? {
-            if n.repo != repo && !candidate_repos.contains(&n.repo) && self.can_read(&n.repo) {
-                candidate_repos.insert(n.repo);
+        for tenant in self.store.tenants().map_err(store_err)? {
+            if tenant != repo && self.can_read(&tenant) {
+                candidate_repos.insert(tenant);
             }
         }
         let candidate_repos: Vec<String> = candidate_repos.into_iter().collect();

@@ -19,7 +19,8 @@ pub mod kek;
 #[cfg(test)]
 mod kek_tests;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::RwLock;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -141,8 +142,21 @@ pub struct MemoryDagStore<N> {
     /// L9-WP15: the external KEK. When set, keyring entries hold their tenant key wrapped, never
     /// in clear ([`with_kek`](Self::with_kek)).
     kek: Option<zeroize::Zeroizing<[u8; kek::KEK_LEN]>>,
+    /// Which readable node ids each tenant owns — see [`TenantIndex`].
+    tenant_index: RwLock<Option<TenantIndex>>,
     _node: std::marker::PhantomData<N>,
 }
+
+/// Tenant → the ids of its readable nodes, id-sorted (the order a scan of the
+/// node column family yields them in).
+///
+/// Node keys are bare content hashes, so the backend cannot answer "the nodes of
+/// one tenant" without decoding every node in the store. This index answers it
+/// from memory. It is derived state, never persisted: built by one full scan the
+/// first time it is asked for (or by [`MemoryDagStore::warm_tenant_index`]) and
+/// kept current by every node write, which all go through this store. A
+/// crypto-shredded tenant's nodes decode to nothing and so are never in it.
+type TenantIndex = BTreeMap<String, BTreeSet<ContentHash>>;
 
 impl<N> MemoryDagStore<N>
 where
@@ -153,6 +167,7 @@ where
             kv,
             encrypt_at_rest: false,
             kek: None,
+            tenant_index: RwLock::new(None),
             _node: std::marker::PhantomData,
         }
     }
@@ -166,6 +181,7 @@ where
             kv,
             encrypt_at_rest: true,
             kek: None,
+            tenant_index: RwLock::new(None),
             _node: std::marker::PhantomData,
         }
     }
@@ -194,6 +210,7 @@ where
             kv,
             encrypt_at_rest: encrypted,
             kek: None,
+            tenant_index: RwLock::new(None),
             _node: std::marker::PhantomData,
         };
         if let Some(k) = kek {
@@ -361,6 +378,10 @@ where
             Some(e) => {
                 let existed = e.key.is_some();
                 self.put_keyring_entry(tenant, &shred::KeyringEntry { gen: e.gen, key: None, wrapped: None })?;
+                // Its nodes now read as forgotten, so they leave the tenant index.
+                if let Some(ix) = self.tenant_index_write()?.as_mut() {
+                    ix.remove(tenant);
+                }
                 Ok(existed)
             }
         }
@@ -583,6 +604,7 @@ where
         self.kv
             .kv_put(cf::NODES, id.as_bytes(), &bytes)
             .map_err(StoreError::Backend)?;
+        self.index_written_nodes([(node.tenant(), id)])?;
         Ok(id)
     }
 
@@ -600,11 +622,136 @@ where
     }
 
     pub fn node_count(&self) -> Result<usize, StoreError> {
-        Ok(self.kv.kv_iter_cf(cf::NODES).map_err(StoreError::Backend)?.len())
+        self.kv.kv_count_cf(cf::NODES).map_err(StoreError::Backend)
     }
 
     pub fn edge_count(&self) -> Result<usize, StoreError> {
-        Ok(self.kv.kv_iter_cf(cf::EDGES_OUT).map_err(StoreError::Backend)?.len())
+        self.kv.kv_count_cf(cf::EDGES_OUT).map_err(StoreError::Backend)
+    }
+
+    // ---- tenant index ----
+
+    fn tenant_index_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, Option<TenantIndex>>, StoreError> {
+        self.tenant_index
+            .write()
+            .map_err(|_| StoreError::Backend("tenant index lock poisoned".into()))
+    }
+
+    /// Record nodes that were just durably written. A no-op until the index has
+    /// been built: the build scans the backend, so it sees them anyway. Called
+    /// AFTER the backend write, and the build holds the write lock across its
+    /// scan, so a node can be indexed twice (harmless, it is a set) but never
+    /// missed.
+    fn index_written_nodes<'t>(
+        &self,
+        written: impl IntoIterator<Item = (&'t str, ContentHash)>,
+    ) -> Result<(), StoreError> {
+        if let Some(ix) = self.tenant_index_write()?.as_mut() {
+            for (tenant, id) in written {
+                match ix.get_mut(tenant) {
+                    Some(ids) => {
+                        ids.insert(id);
+                    }
+                    None => {
+                        ix.insert(tenant.to_string(), BTreeSet::from([id]));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `f` over the tenant index, building it first if this is the first
+    /// use. The build is the one full node scan a process pays; every later call
+    /// takes a shared lock and reads memory.
+    fn with_tenant_index<T>(&self, f: impl FnOnce(&TenantIndex) -> T) -> Result<T, StoreError> {
+        {
+            let guard = self
+                .tenant_index
+                .read()
+                .map_err(|_| StoreError::Backend("tenant index lock poisoned".into()))?;
+            if let Some(ix) = guard.as_ref() {
+                return Ok(f(ix));
+            }
+        }
+        let mut guard = self.tenant_index_write()?;
+        // Another caller may have built it while this one waited for the lock.
+        let ix = match guard.take() {
+            Some(ix) => ix,
+            None => {
+                let mut ix = TenantIndex::new();
+                for n in self.all_nodes()? {
+                    ix.entry(n.tenant().to_string()).or_default().insert(n.id());
+                }
+                ix
+            }
+        };
+        let out = f(&ix);
+        *guard = Some(ix);
+        Ok(out)
+    }
+
+    /// Build the tenant index now instead of on the first tenant-scoped read. A
+    /// long-running server calls this once at startup (off the request path) so
+    /// no caller pays for the scan. Idempotent.
+    pub fn warm_tenant_index(&self) -> Result<(), StoreError> {
+        self.with_tenant_index(|_| ())
+    }
+
+    /// The ids of every readable node `tenant` owns, id-sorted. No backend read
+    /// once the index is built.
+    pub fn tenant_node_ids(&self, tenant: &str) -> Result<Vec<ContentHash>, StoreError> {
+        self.with_tenant_index(|ix| ix.get(tenant).map(|ids| ids.iter().copied().collect()).unwrap_or_default())
+    }
+
+    /// How many readable nodes `tenant` owns.
+    pub fn tenant_node_count(&self, tenant: &str) -> Result<usize, StoreError> {
+        self.with_tenant_index(|ix| ix.get(tenant).map(|ids| ids.len()).unwrap_or(0))
+    }
+
+    /// Every tenant that owns at least one readable node, name-sorted.
+    pub fn tenants(&self) -> Result<Vec<String>, StoreError> {
+        self.with_tenant_index(|ix| ix.iter().filter(|(_, ids)| !ids.is_empty()).map(|(t, _)| t.clone()).collect())
+    }
+
+    /// Every readable node `tenant` owns, id-sorted: one point read per node,
+    /// so the cost is the tenant, not the store. Equal to filtering
+    /// [`all_nodes`](Self::all_nodes) by tenant.
+    pub fn tenant_nodes(&self, tenant: &str) -> Result<Vec<N>, StoreError> {
+        let ids = self.tenant_node_ids(tenant)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(n) = self.get_node(&id)? {
+                out.push(n);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The ids of stored nodes whose lowercase hex id starts with `hex_prefix`,
+    /// id-sorted, WITHOUT decoding any node: a seek on the whole bytes of the
+    /// prefix, then a filter for an odd trailing digit. Tenant-blind and
+    /// includes unreadable (shredded) nodes, so a caller must still load each
+    /// candidate and apply its own visibility rule. Text that is not lowercase
+    /// hex matches nothing.
+    pub fn node_ids_with_hex_prefix(&self, hex_prefix: &str) -> Result<Vec<ContentHash>, StoreError> {
+        if !hex_prefix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || hex_prefix.len() > 64 {
+            return Ok(Vec::new());
+        }
+        let whole = &hex_prefix[..hex_prefix.len() / 2 * 2];
+        let seek = hex::decode(whole).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let mut out = Vec::new();
+        for (k, _) in self.kv.kv_scan_prefix(cf::NODES, &seek).map_err(StoreError::Backend)? {
+            let id_bytes: [u8; 32] = k
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Serde("node key is not a 32-byte content hash".into()))?;
+            let id = ContentHash(id_bytes);
+            if id.to_hex().starts_with(hex_prefix) {
+                out.push(id);
+            }
+        }
+        Ok(out)
     }
 
     /// Write a consistent point-in-time snapshot of the store to `dest` (which
@@ -618,8 +765,9 @@ where
         self.kv.kv_checkpoint(dest.as_ref()).map_err(StoreError::Backend)
     }
 
-    /// Deserialize every node. Linear scan — fine for CLI/report use; recall uses
-    /// targeted queries instead. Crypto-shredded nodes (sealed, key destroyed)
+    /// Deserialize every node. A scan and decode of the whole store — for
+    /// CLI/report use and one-off builds only, never per request: a read scoped
+    /// to one tenant uses [`tenant_nodes`](Self::tenant_nodes). Crypto-shredded nodes (sealed, key destroyed)
     /// are skipped — forgotten, not an error.
     pub fn all_nodes(&self) -> Result<Vec<N>, StoreError> {
         let mut out = Vec::new();
@@ -635,9 +783,9 @@ where
         Ok(out)
     }
 
-    /// Every edge in the store (one scan of the out-edge CF). For readers that need
-    /// global graph structure — e.g. reachability of a commit from a branch tip
-    /// (ADR-09 in-flight layer). O(edges).
+    /// Every edge in the store (one scan of the out-edge CF), O(edges). For
+    /// CLI/report use only, never per request: walk from a node with
+    /// [`out_edges`](Self::out_edges) / [`in_edges`](Self::in_edges) instead.
     pub fn all_edges(&self) -> Result<Vec<Edge>, StoreError> {
         self.scan_prefix(cf::EDGES_OUT, &[])
     }
@@ -751,18 +899,19 @@ where
             }
             ops.extend(self.edge_put_ops(e, &batch_tenants)?);
         }
-        self.kv.kv_write_batch(&ops).map_err(StoreError::Backend)
+        self.kv.kv_write_batch(&ops).map_err(StoreError::Backend)?;
+        self.index_written_nodes(batch_tenants.iter().map(|(id, tenant)| (tenant.as_str(), *id)))
     }
 
     fn scan_prefix(&self, cf: &str, prefix: &[u8]) -> Result<Vec<Edge>, StoreError> {
         let mut out = Vec::new();
         let mut keys = HashMap::new();
-        for (k, v) in self.kv.kv_iter_cf(cf).map_err(StoreError::Backend)? {
-            if k.starts_with(prefix) {
-                // Crypto-shredded edges decode to None: forgotten, not an error.
-                if let Some(e) = self.decode_edge(cf, &k, &v, &mut keys)? {
-                    out.push(e);
-                }
+        // A backend seek, not a filtered scan: the edges of one node must cost
+        // that node's degree, however many edges the store holds.
+        for (k, v) in self.kv.kv_scan_prefix(cf, prefix).map_err(StoreError::Backend)? {
+            // Crypto-shredded edges decode to None: forgotten, not an error.
+            if let Some(e) = self.decode_edge(cf, &k, &v, &mut keys)? {
+                out.push(e);
             }
         }
         Ok(out)
@@ -1698,5 +1847,186 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert!(!stored[0].quarantined, "confirmed edge must not be re-quarantined by a batch commit");
         assert_eq!(stored[0].provenance.asserter, "ingest", "canonical provenance preserved");
+    }
+
+    // ---- read cost: seeks and the tenant index, never a whole-store scan ----
+
+    /// A store over a scan-counting backend, plus the handle on its count of
+    /// whole-column-family scans.
+    fn counted_store() -> (MemoryDagStore<MemoryNode>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let kv = kv::ScanCountingKv::new(InMemoryKv::new());
+        let scans = kv.full_scans_handle();
+        (MemoryDagStore::new(Box::new(kv)), scans)
+    }
+
+    fn scans(h: &std::sync::atomic::AtomicUsize) -> usize {
+        h.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn edge_lookups_and_edge_writes_never_scan_the_column_family() {
+        let (s, h) = counted_store();
+        let (a, b, c) = (node("a"), node("b"), node("c"));
+        s.commit(&[a.clone(), b.clone(), c.clone()], &[edge(&a, &b, EdgeKind::Supersedes)]).unwrap();
+        s.add_edge(&edge(&b, &c, EdgeKind::Supersedes)).unwrap();
+        assert_eq!(scans(&h), 0, "writing an edge (incl. the demotion check) is a seek");
+
+        assert_eq!(s.out_edges(&a.compute_id()).unwrap().len(), 1);
+        assert_eq!(s.in_edges(&c.compute_id()).unwrap().len(), 1);
+        assert!(s.out_edges(&c.compute_id()).unwrap().is_empty());
+        assert_eq!(
+            s.reachable_via(&a.compute_id(), EdgeKind::Supersedes).unwrap(),
+            vec![b.compute_id(), c.compute_id()]
+        );
+        assert!(s.would_cycle_supersedes(&c.compute_id(), &a.compute_id()).unwrap());
+        assert_eq!(s.node_count().unwrap(), 3);
+        assert_eq!(s.edge_count().unwrap(), 2);
+        assert_eq!(scans(&h), 0, "edge lookups, walks and counts are seeks, not scans");
+    }
+
+    /// An edge lookup returns exactly the edges of that node — not those of a
+    /// node whose id merely sorts next to it.
+    #[test]
+    fn out_edges_returns_only_that_nodes_edges() {
+        let s = store();
+        let nodes: Vec<MemoryNode> = (0..40).map(|i| node(&format!("n{i}"))).collect();
+        let mut edges = Vec::new();
+        for w in nodes.windows(2) {
+            edges.push(edge(&w[0], &w[1], EdgeKind::TemporalNext));
+        }
+        edges.push(edge(&nodes[0], &nodes[5], EdgeKind::References));
+        s.commit(&nodes, &edges).unwrap();
+        for (i, n) in nodes.iter().enumerate() {
+            let id = n.compute_id();
+            let out = s.out_edges(&id).unwrap();
+            assert!(out.iter().all(|e| e.from == id));
+            let expect_out = match i {
+                0 => 2,
+                39 => 0,
+                _ => 1,
+            };
+            assert_eq!(out.len(), expect_out, "out-degree of node {i}");
+            let inn = s.in_edges(&id).unwrap();
+            assert!(inn.iter().all(|e| e.to == id));
+            let expect_in = match i {
+                0 => 0,
+                5 => 2,
+                _ => 1,
+            };
+            assert_eq!(inn.len(), expect_in, "in-degree of node {i}");
+        }
+        assert_eq!(s.all_edges().unwrap().len(), 40);
+    }
+
+    fn sorted_tenant(s: &MemoryDagStore<MemoryNode>, tenant: &str) -> Vec<MemoryNode> {
+        s.all_nodes().unwrap().into_iter().filter(|n| n.repo == tenant).collect()
+    }
+
+    #[test]
+    fn tenant_nodes_equals_a_full_scan_filtered_by_tenant() {
+        let s = store();
+        // Written BEFORE the index exists: the lazy build must find them.
+        s.put_node(&tenant_node("r1", "one")).unwrap();
+        s.commit(&[tenant_node("r1", "two"), tenant_node("r2", "three")], &[]).unwrap();
+        for t in ["r1", "r2", "absent"] {
+            assert_eq!(s.tenant_nodes(t).unwrap(), sorted_tenant(&s, t), "tenant {t} after lazy build");
+        }
+        assert_eq!(s.tenants().unwrap(), vec!["r1".to_string(), "r2".to_string()]);
+
+        // Written AFTER it exists: every node write keeps it current.
+        s.put_node(&tenant_node("r2", "four")).unwrap();
+        s.commit(&[tenant_node("r3", "five"), tenant_node("r1", "six")], &[]).unwrap();
+        // Re-writing a node (same id) does not duplicate it.
+        s.put_node(&tenant_node("r1", "one")).unwrap();
+        for t in ["r1", "r2", "r3", "absent"] {
+            assert_eq!(s.tenant_nodes(t).unwrap(), sorted_tenant(&s, t), "tenant {t} after writes");
+            assert_eq!(s.tenant_node_count(t).unwrap(), sorted_tenant(&s, t).len());
+        }
+        assert_eq!(s.tenant_node_count("r1").unwrap(), 3);
+        assert_eq!(s.tenants().unwrap(), vec!["r1".to_string(), "r2".to_string(), "r3".to_string()]);
+        // id-sorted, like a scan of the node column family.
+        let ids = s.tenant_node_ids("r1").unwrap();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn tenant_reads_scan_the_store_once_then_never_again() {
+        let (s, h) = counted_store();
+        s.commit(&[tenant_node("r1", "one"), tenant_node("r2", "two")], &[]).unwrap();
+        assert_eq!(scans(&h), 0);
+        s.warm_tenant_index().unwrap();
+        assert_eq!(scans(&h), 1, "the index build is one scan of the node column family");
+        s.warm_tenant_index().unwrap();
+        s.put_node(&tenant_node("r1", "three")).unwrap();
+        assert_eq!(s.tenant_nodes("r1").unwrap().len(), 2);
+        assert_eq!(s.tenant_node_ids("r2").unwrap().len(), 1);
+        assert_eq!(s.tenant_node_count("r1").unwrap(), 2);
+        assert_eq!(s.tenants().unwrap().len(), 2);
+        assert_eq!(scans(&h), 1, "tenant reads and node writes after the build never scan");
+    }
+
+    /// Supersession and status changes overwrite a node in place (same id, same
+    /// tenant): the index keeps pointing at it and the read sees the new state.
+    #[test]
+    fn tenant_nodes_reflects_in_place_status_changes() {
+        let s = store();
+        let (old, new) = (tenant_node("r1", "old"), tenant_node("r1", "new"));
+        s.commit(&[old.clone(), new.clone()], &[]).unwrap();
+        s.warm_tenant_index().unwrap();
+        s.apply_supersession(&edge(&new, &old, EdgeKind::Supersedes)).unwrap();
+        let got = s.tenant_nodes("r1").unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got.iter().find(|n| n.compute_id() == old.compute_id()).map(|n| n.status),
+            Some(Status::Superseded)
+        );
+    }
+
+    #[test]
+    fn shredded_tenant_leaves_the_index_and_returns_when_it_writes_again() {
+        let s = enc_store();
+        s.commit(&[tenant_node("r1", "one"), tenant_node("r2", "two")], &[]).unwrap();
+        s.warm_tenant_index().unwrap();
+        assert!(s.shred_tenant("r1").unwrap());
+        assert!(s.tenant_nodes("r1").unwrap().is_empty(), "forgotten tenant has no readable nodes");
+        assert_eq!(s.tenant_node_count("r1").unwrap(), 0);
+        assert_eq!(s.tenants().unwrap(), vec!["r2".to_string()]);
+        assert_eq!(s.tenant_nodes("r2").unwrap(), sorted_tenant(&s, "r2"));
+
+        let again = tenant_node("r1", "post-shred");
+        s.put_node(&again).unwrap();
+        assert_eq!(s.tenant_nodes("r1").unwrap(), vec![again]);
+        assert_eq!(s.tenants().unwrap(), vec!["r1".to_string(), "r2".to_string()]);
+
+        // A store that builds its index AFTER the shred agrees.
+        let late = enc_store();
+        late.commit(&[tenant_node("r1", "one"), tenant_node("r2", "two")], &[]).unwrap();
+        late.shred_tenant("r1").unwrap();
+        assert!(late.tenant_nodes("r1").unwrap().is_empty());
+        assert_eq!(late.tenants().unwrap(), vec!["r2".to_string()]);
+    }
+
+    #[test]
+    fn hex_prefix_lookup_matches_a_scan_and_never_scans() {
+        let (s, h) = counted_store();
+        let nodes: Vec<MemoryNode> = (0..200).map(|i| node(&format!("n{i}"))).collect();
+        s.commit(&nodes, &[]).unwrap();
+        let all: Vec<ContentHash> = {
+            let mut v: Vec<_> = nodes.iter().map(|n| n.compute_id()).collect();
+            v.sort();
+            v
+        };
+        let full = all[17].to_hex();
+        // Even, odd, empty, full-length, and a 1-digit prefix shared by several ids.
+        for p in [&full[..8], &full[..7], &full[..1], &full[..2], &full[..3], "", full.as_str()] {
+            let want: Vec<ContentHash> = all.iter().copied().filter(|id| id.to_hex().starts_with(p)).collect();
+            assert_eq!(s.node_ids_with_hex_prefix(p).unwrap(), want, "prefix {p:?}");
+        }
+        assert_eq!(s.node_ids_with_hex_prefix(&full).unwrap(), vec![all[17]]);
+        // Ids are lowercase hex: anything else matches nothing (as a scan would).
+        assert!(s.node_ids_with_hex_prefix(&full[..8].to_uppercase().replace(char::is_numeric, "A")).unwrap().is_empty());
+        assert!(s.node_ids_with_hex_prefix("zz").unwrap().is_empty());
+        assert!(s.node_ids_with_hex_prefix(&format!("{full}0")).unwrap().is_empty());
+        assert_eq!(scans(&h), 0, "prefix lookups seek on the node key");
     }
 }

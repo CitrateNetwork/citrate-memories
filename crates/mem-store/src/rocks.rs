@@ -95,6 +95,36 @@ impl KvStore for RocksKv {
         Ok(out)
     }
 
+    /// A seek to `prefix` and a walk while the key still carries it — the cost is
+    /// the matching entries, not the column family. (No prefix extractor is
+    /// configured, so the iterator is total-order and the seek is exact.)
+    fn kv_scan_prefix(&self, cf: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let h = self.cf(cf)?;
+        let mut out = Vec::new();
+        for item in self
+            .db
+            .iterator_cf(h, IteratorMode::From(prefix, rocksdb::Direction::Forward))
+        {
+            let (k, v) = item.map_err(|e| e.to_string())?;
+            if !k.starts_with(prefix) {
+                break;
+            }
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// Counts in place: nothing is copied out of the iterator.
+    fn kv_count_cf(&self, cf: &str) -> Result<usize, String> {
+        let h = self.cf(cf)?;
+        let mut n = 0usize;
+        for item in self.db.iterator_cf(h, IteratorMode::Start) {
+            item.map_err(|e| e.to_string())?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// Flush every column family (so no WAL file still holds an old value), then compact `cf`
     /// down to the bottommost level, so SST files holding overwritten versions are rewritten and
     /// deleted. Used after the keyring is re-wrapped under a KEK (L9-WP15).
@@ -158,8 +188,8 @@ mod tests {
     #[test]
     fn rocksdb_satisfies_kvstore_contract() {
         let dir = temp_dir("conf");
-        // run_conformance touches CFs "cf", "it", "ba".
-        let kv = RocksKv::open(&dir, &["cf", "it", "ba"]).expect("open rocks");
+        // run_conformance touches CFs "cf", "it", "px", "ba".
+        let kv = RocksKv::open(&dir, &["cf", "it", "px", "ba"]).expect("open rocks");
         run_conformance(&kv);
         drop(kv);
         let _ = std::fs::remove_dir_all(&dir);
