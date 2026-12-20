@@ -34,6 +34,27 @@ pub trait KvStore: Send + Sync {
     #[allow(clippy::type_complexity)]
     fn kv_iter_cf(&self, cf: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String>;
 
+    /// Every entry of `cf` whose key starts with `prefix`, key-sorted. An empty
+    /// prefix is the whole column family.
+    ///
+    /// The default filters a full [`kv_iter_cf`](Self::kv_iter_cf), which is
+    /// correct for any backend but costs a scan (and a copy) of the entire
+    /// column family per call. A backend with ordered keys MUST override it with
+    /// a seek: every edge lookup in `MemoryDagStore` is one of these, so the
+    /// default turns "the edges of one node" into "every edge in the store".
+    #[allow(clippy::type_complexity)]
+    fn kv_scan_prefix(&self, cf: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let mut all = self.kv_iter_cf(cf)?;
+        all.retain(|(k, _)| k.starts_with(prefix));
+        Ok(all)
+    }
+
+    /// How many entries `cf` holds. The default materializes the column family;
+    /// backends override it to count without copying keys and values out.
+    fn kv_count_cf(&self, cf: &str) -> Result<usize, String> {
+        Ok(self.kv_iter_cf(cf)?.len())
+    }
+
     /// Apply a sequence of operations as a single atomic write.
     /// Contract: either every op is durably applied, or none is.
     fn kv_write_batch(&self, ops: &[KvOp]) -> Result<(), String> {
@@ -116,6 +137,25 @@ impl KvStore for InMemoryKv {
             .unwrap_or_default())
     }
 
+    /// A range seek over the sorted map: touches only the matching keys.
+    fn kv_scan_prefix(&self, cf: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let data = self.data.read().map_err(|_| "kv lock poisoned".to_string())?;
+        Ok(data
+            .get(cf)
+            .map(|m| {
+                m.range::<[u8], _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+                    .take_while(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    fn kv_count_cf(&self, cf: &str) -> Result<usize, String> {
+        let data = self.data.read().map_err(|_| "kv lock poisoned".to_string())?;
+        Ok(data.get(cf).map(|m| m.len()).unwrap_or(0))
+    }
+
     /// Real atomicity: the whole batch is applied under one write lock, so no
     /// reader can observe a partial batch.
     fn kv_write_batch(&self, ops: &[KvOp]) -> Result<(), String> {
@@ -133,6 +173,65 @@ impl KvStore for InMemoryKv {
             }
         }
         Ok(())
+    }
+}
+
+/// Instrumentation decorator: forwards every call to `inner` and counts the
+/// whole-column-family scans ([`KvStore::kv_iter_cf`]) made through it.
+///
+/// A full scan is the one operation whose cost grows with the whole store
+/// rather than with the answer, so "how many did this request do" is the number
+/// that decides whether a read path stays fast as the graph grows. Tests pin it
+/// at zero for the per-request paths; an operator can wrap a live backend the
+/// same way to find a regression. The counter is shared, so keep a clone of
+/// [`full_scans_handle`](Self::full_scans_handle) before boxing the wrapper.
+pub struct ScanCountingKv<K> {
+    inner: K,
+    full_scans: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<K: KvStore> ScanCountingKv<K> {
+    pub fn new(inner: K) -> Self {
+        Self { inner, full_scans: Default::default() }
+    }
+
+    /// A handle on the running count of `kv_iter_cf` calls.
+    pub fn full_scans_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::clone(&self.full_scans)
+    }
+}
+
+impl<K: KvStore> KvStore for ScanCountingKv<K> {
+    fn kv_get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        self.inner.kv_get(cf, key)
+    }
+    fn kv_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<(), String> {
+        self.inner.kv_put(cf, key, value)
+    }
+    fn kv_delete(&self, cf: &str, key: &[u8]) -> Result<(), String> {
+        self.inner.kv_delete(cf, key)
+    }
+    fn kv_exists(&self, cf: &str, key: &[u8]) -> Result<bool, String> {
+        self.inner.kv_exists(cf, key)
+    }
+    fn kv_iter_cf(&self, cf: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        self.full_scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.kv_iter_cf(cf)
+    }
+    fn kv_scan_prefix(&self, cf: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        self.inner.kv_scan_prefix(cf, prefix)
+    }
+    fn kv_count_cf(&self, cf: &str) -> Result<usize, String> {
+        self.inner.kv_count_cf(cf)
+    }
+    fn kv_write_batch(&self, ops: &[KvOp]) -> Result<(), String> {
+        self.inner.kv_write_batch(ops)
+    }
+    fn kv_checkpoint(&self, dest: &std::path::Path) -> Result<(), String> {
+        self.inner.kv_checkpoint(dest)
+    }
+    fn kv_purge_overwritten(&self, cf: &str) -> Result<(), String> {
+        self.inner.kv_purge_overwritten(cf)
     }
 }
 
@@ -159,6 +258,29 @@ pub(crate) fn run_conformance(kv: &dyn KvStore) {
     let keys: Vec<_> = kv.kv_iter_cf("it").expect("iter").into_iter().map(|(k, _)| k).collect();
     assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
 
+    // prefix scan: exactly the keys under the prefix, key-sorted; the empty
+    // prefix is the whole cf; a prefix past every key is empty. The 0xff key
+    // guards a seek implementation that computes an exclusive upper bound.
+    for k in [&b"ab"[..], b"a", b"abc", b"abd", b"ac", b"b", b"\xff", b"\xff\x01"] {
+        kv.kv_put("px", k, k).expect("put");
+    }
+    let scan = |p: &[u8]| -> Vec<Vec<u8>> {
+        kv.kv_scan_prefix("px", p).expect("scan").into_iter().map(|(k, _)| k).collect()
+    };
+    assert_eq!(scan(b"ab"), vec![b"ab".to_vec(), b"abc".to_vec(), b"abd".to_vec()]);
+    assert_eq!(scan(b"abc"), vec![b"abc".to_vec()]);
+    assert_eq!(scan(b"\xff"), vec![b"\xff".to_vec(), b"\xff\x01".to_vec()]);
+    assert!(scan(b"abe").is_empty());
+    assert!(scan(b"zz").is_empty());
+    assert_eq!(scan(b"").len(), 8);
+    assert_eq!(
+        kv.kv_scan_prefix("px", b"ab").expect("scan")[1],
+        (b"abc".to_vec(), b"abc".to_vec()),
+        "values travel with their keys"
+    );
+    assert!(kv.kv_scan_prefix("never-written-px", b"a").unwrap_or_default().is_empty());
+    assert_eq!(kv.kv_count_cf("px").expect("count"), 8);
+
     // atomic batch: all puts land, the delete removes
     kv.kv_put("ba", b"old", b"x").expect("put");
     let ops = vec![
@@ -179,6 +301,48 @@ mod tests {
     #[test]
     fn in_memory_satisfies_kvstore_contract() {
         run_conformance(&InMemoryKv::new());
+    }
+
+    /// A backend that overrides nothing still satisfies the contract through the
+    /// trait's default `kv_scan_prefix` / `kv_count_cf`.
+    #[test]
+    fn default_prefix_scan_and_count_satisfy_the_contract() {
+        struct Plain(InMemoryKv);
+        impl KvStore for Plain {
+            fn kv_get(&self, cf: &str, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+                self.0.kv_get(cf, key)
+            }
+            fn kv_put(&self, cf: &str, key: &[u8], value: &[u8]) -> Result<(), String> {
+                self.0.kv_put(cf, key, value)
+            }
+            fn kv_delete(&self, cf: &str, key: &[u8]) -> Result<(), String> {
+                self.0.kv_delete(cf, key)
+            }
+            fn kv_exists(&self, cf: &str, key: &[u8]) -> Result<bool, String> {
+                self.0.kv_exists(cf, key)
+            }
+            fn kv_iter_cf(&self, cf: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+                self.0.kv_iter_cf(cf)
+            }
+        }
+        run_conformance(&Plain(InMemoryKv::new()));
+    }
+
+    #[test]
+    fn scan_counter_counts_full_scans_only() {
+        let kv = ScanCountingKv::new(InMemoryKv::new());
+        let scans = kv.full_scans_handle();
+        run_conformance(&kv);
+        let after_conformance = scans.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after_conformance >= 1, "kv_iter_cf is counted");
+        kv.kv_scan_prefix("px", b"a").unwrap();
+        kv.kv_count_cf("px").unwrap();
+        kv.kv_get("px", b"a").unwrap();
+        assert_eq!(
+            scans.load(std::sync::atomic::Ordering::Relaxed),
+            after_conformance,
+            "seeks, counts and point reads are not full scans"
+        );
     }
 
     #[test]

@@ -295,6 +295,24 @@ async fn main() {
         byom_limits: Arc::new(mem_gateway::http::ByomLimits::default()),
     };
 
+    // Build the store's tenant index off the request path. It is the one full
+    // node scan this process makes; without this the first tenant-scoped read
+    // after every (re)start would pay for it.
+    {
+        let store = Arc::clone(&state.store);
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            match store.warm_tenant_index() {
+                Ok(()) => eprintln!(
+                    "mem-gateway: tenant index ready in {:.1}s ({} tenants)",
+                    started.elapsed().as_secs_f32(),
+                    store.tenants().map(|t| t.len()).unwrap_or(0)
+                ),
+                Err(e) => eprintln!("mem-gateway: tenant index build failed ({e}); it will be retried on first read"),
+            }
+        });
+    }
+
     if let Err(e) = run(state, &args.bind).await {
         fail(&format!("server error: {e}"));
     }

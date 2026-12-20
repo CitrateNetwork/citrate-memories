@@ -404,7 +404,7 @@ fn remote_branches(repo: &str) -> Result<(String, Vec<(String, String)>), String
 /// True if any non-default branch has moved relative to its stored watermark (new
 /// or advanced), or an Active `Branch` node's branch has vanished from the remote
 /// (deleted/merged). Either way the repo needs a drain, which ingests + reaps.
-fn branch_drifted(repo: &str, store: &MemoryDagStore<MemoryNode>, all: &[MemoryNode]) -> bool {
+fn branch_drifted(repo: &str, store: &MemoryDagStore<MemoryNode>) -> bool {
     let (default, branches) = match remote_branches(repo) {
         Ok(v) => v,
         Err(e) => {
@@ -427,7 +427,10 @@ fn branch_drifted(repo: &str, store: &MemoryDagStore<MemoryNode>, all: &[MemoryN
         }
     }
     let live: HashSet<&str> = branches.iter().map(|(n, _)| n.as_str()).collect();
-    all.iter().any(|n| {
+    // This repo's nodes only (the store's tenant index), read when the cheaper
+    // watermark checks above found nothing — never a decode of the whole store.
+    let nodes = store.tenant_nodes(repo).unwrap_or_default();
+    nodes.iter().any(|n| {
         n.kind == NodeKind::Branch
             && n.repo == repo
             && n.status == Status::Active
@@ -452,8 +455,6 @@ pub fn reconcile_into_queue(
         let q = queue.lock().unwrap_or_else(|p| p.into_inner());
         q.iter().map(|e| e.repo.clone()).collect()
     };
-    // One snapshot for branch-node lookups (deleted-branch detection) this sweep.
-    let all = store.all_nodes().unwrap_or_default();
     let mut enqueued = 0;
     for repo in federation_repos(base) {
         if already.contains(&repo) {
@@ -471,7 +472,7 @@ pub fn reconcile_into_queue(
             .ok()
             .flatten();
         let default_drift = is_drifted(wm.as_ref().and_then(|w| w.head.as_deref()), &remote);
-        if default_drift || branch_drifted(&repo, store, &all) {
+        if default_drift || branch_drifted(&repo, store) {
             queue
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -866,7 +867,7 @@ dep_repo = "citrate-chain"
         let store = MemoryDagStore::new(Box::new(mem_store::kv::InMemoryKv::new()));
         // A non-default branch with no per-branch watermark is drift → needs a drain.
         assert!(
-            branch_drifted("citrate-b", &store, &[]),
+            branch_drifted("citrate-b", &store),
             "a new feature branch must register as drift"
         );
 
