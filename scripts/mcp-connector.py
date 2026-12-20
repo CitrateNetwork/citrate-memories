@@ -22,6 +22,10 @@ Memories gateway and writes the reply back. It has two modes:
            line to the gateway's MCP endpoint:
                POST {MEM_GATEWAY_ORIGIN}/mcp/u/{sub}
                Authorization: Bearer {id_token}
+               X-Citrate-PQ-Sig: {citrate_pq_sig}
+           The identity layer signs every id_token twice (RS256 + ML-DSA-65);
+           the second signature arrives as `citrate_pq_sig` in each /token
+           response and the gateway refuses a token sent without it.
            You never paste a token: after `login`, entitlement follows your
            identity (an operator adds your email to the team allowlist and you
            are provisioned on first call).
@@ -255,6 +259,14 @@ def do_login():
     return _store_login(tok)
 
 
+def _pq_sig_of(tok):
+    """The id_token's detached ML-DSA-65 signature (`<protected>.<signature>`) from
+    a /token response, or "" when the response has none. It is only ever valid for
+    the id_token in the SAME response, so the two are stored and replaced together."""
+    v = tok.get("citrate_pq_sig")
+    return v.strip() if isinstance(v, str) else ""
+
+
 def _store_login(tok):
     """Persist a successful token response. Shared by the browser and device
     logins, so both leave the identical credential file and refresh semantics."""
@@ -268,9 +280,11 @@ def _store_login(tok):
         _log("id_token has no sub — cannot continue.")
         return 2
 
+    pq_sig = _pq_sig_of(tok)
     _save_auth({
         "sub": sub,
         "id_token": id_token,
+        "pq_sig": pq_sig,
         "refresh_token": tok.get("refresh_token", ""),
         "id_token_exp": claims.get("exp", 0),
         "issuer": ISSUER,
@@ -282,6 +296,10 @@ def _store_login(tok):
     if not tok.get("refresh_token"):
         _log("note: no refresh token was issued; you may need to re-run `login` when "
              "the session expires.")
+    if not pq_sig:
+        _log("warning: the token response carried no citrate_pq_sig (the id_token's "
+             "ML-DSA-65 signature). The gateway requires it; calls will be refused "
+             "until the identity layer returns one.")
     _log("You can now use Citrate Memories from your agent — no token to paste.")
     return 0
 
@@ -397,10 +415,16 @@ def do_device_login():
 # --------------------------------------------------------------------------
 def _fresh_id_token(auth):
     """Return a currently-valid id_token, refreshing via the refresh token when it
-    is within 60s of expiry. Persists rotated tokens. Returns (id_token, sub)."""
+    is within 60s of expiry. Persists rotated tokens. Returns
+    (id_token, sub, pq_sig).
+
+    A stored id_token with no pq_sig (a credential file from before the gateway
+    required one) is treated as expired: the gateway would refuse it, and a
+    refresh returns a token with its signature."""
     now = int(time.time())
-    if auth.get("id_token") and int(auth.get("id_token_exp", 0)) - 60 > now:
-        return auth["id_token"], auth["sub"]
+    if (auth.get("id_token") and auth.get("pq_sig")
+            and int(auth.get("id_token_exp", 0)) - 60 > now):
+        return auth["id_token"], auth["sub"], auth["pq_sig"]
     rt = auth.get("refresh_token")
     if not rt:
         raise RuntimeError("session expired and no refresh token — run `login` again")
@@ -413,8 +437,14 @@ def _fresh_id_token(auth):
     id_token = tok.get("id_token")
     if not id_token:
         raise RuntimeError("refresh returned no id_token — run `login` again")
+    pq_sig = _pq_sig_of(tok)
+    if not pq_sig:
+        raise RuntimeError("the identity layer returned an id_token without its "
+                           "citrate_pq_sig (ML-DSA-65 signature); the gateway requires "
+                           "both. Run `login` again, and report this if it repeats")
     claims = _jwt_payload(id_token)
     auth["id_token"] = id_token
+    auth["pq_sig"] = pq_sig
     auth["id_token_exp"] = claims.get("exp", 0)
     if tok.get("refresh_token"):  # rotating refresh tokens
         auth["refresh_token"] = tok["refresh_token"]
@@ -423,18 +453,20 @@ def _fresh_id_token(auth):
         _save_auth(auth)
     except Exception as e:
         _log(f"warning: could not persist refreshed token ({e})")
-    return id_token, auth["sub"]
+    return id_token, auth["sub"], pq_sig
 
 
 def _resolve_auth():
-    """Decide how the bridge authenticates. Returns a callable () -> (bearer, sub).
+    """Decide how the bridge authenticates. Returns a callable
+    () -> (bearer, sub, pq_sig); pq_sig is None for a legacy connect token, which
+    the gateway verifies on its own.
 
     Precedence: (1) legacy MEM_CONNECT_TOKEN + MEM_USER_SUB env (unchanged old
     flow); (2) the login store (OIDC id_token, auto-refreshed)."""
     legacy_tok = os.environ.get("MEM_CONNECT_TOKEN", "").strip()
     legacy_sub = os.environ.get("MEM_USER_SUB", "").strip()
     if legacy_tok and legacy_sub:
-        return lambda: (legacy_tok, legacy_sub)
+        return lambda: (legacy_tok, legacy_sub, None)
     auth = _load_auth()
     if auth and (auth.get("refresh_token") or auth.get("id_token")):
         return lambda: _fresh_id_token(auth)
@@ -460,15 +492,28 @@ def _error_response(rpc_id, message):
                        "error": {"code": -32000, "message": f"{_LOG}: {message}"}})
 
 
-def _forward(url, bearer, line):
+def _forward(url, bearer, line, pq_sig=None):
+    headers = {"Authorization": f"Bearer {bearer}",
+               "Content-Type": "application/json",
+               "Accept": "application/json"}
+    if pq_sig:
+        headers["X-Citrate-PQ-Sig"] = pq_sig
     req = urllib.request.Request(
-        url, data=line.encode("utf-8"), method="POST",
-        headers={"Authorization": f"Bearer {bearer}",
-                 "Content-Type": "application/json",
-                 "Accept": "application/json"},
+        url, data=line.encode("utf-8"), method="POST", headers=headers,
     )
     with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         return resp.read().decode("utf-8", errors="replace")
+
+
+def _gateway_error_hint(status):
+    """What the person can do about a gateway refusal, for the error the agent shows."""
+    if status == 401:
+        return (" (the gateway did not accept your sign-in; run `python3 "
+                + os.path.basename(__file__) + " login` and reconnect)")
+    if status == 403:
+        return (" (signed in, but this account has no access: use your verified "
+                "@citrate.ai account, or ask an operator)")
+    return ""
 
 
 def do_bridge():
@@ -483,14 +528,15 @@ def do_bridge():
             continue
         has_id, rpc_id = _rpc_id(line)
         try:
-            bearer, sub = get_creds()
+            bearer, sub, pq_sig = get_creds()
             url = f"{GATEWAY}/mcp/u/{urllib.parse.quote(sub, safe='')}"
-            body = _forward(url, bearer, line)
+            body = _forward(url, bearer, line, pq_sig)
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace").strip()
             msg = f"gateway returned HTTP {e.code}"
             if detail:
                 msg += f": {detail[:300]}"
+            msg += _gateway_error_hint(e.code)
             _log(msg)
             if has_id:
                 out.write(_error_response(rpc_id, msg) + "\n")

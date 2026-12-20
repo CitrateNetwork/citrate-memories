@@ -206,8 +206,8 @@ class DeviceLoginWiring(unittest.TestCase):
             saved = json.load(f)
         self.assertEqual(saved["sub"], "did:citrate:reed")
         self.assertEqual(saved["refresh_token"], "rt-dev")
-        self.assertEqual(set(saved), {"sub", "id_token", "refresh_token", "id_token_exp",
-                                      "issuer", "client_id", "gateway"})
+        self.assertEqual(set(saved), {"sub", "id_token", "pq_sig", "refresh_token",
+                                      "id_token_exp", "issuer", "client_id", "gateway"})
         self.assertEqual(os.stat(self.auth_file).st_mode & 0o777, 0o600)
 
     def test_no_device_endpoint_in_discovery_fails_cleanly(self):
@@ -271,6 +271,116 @@ class PostFormAny(unittest.TestCase):
             status, body = C._post_form_any("https://auth.test/token", {})
         self.assertEqual(status, 502)
         self.assertEqual(body["error"], "http_error")
+
+
+class PqSignature(unittest.TestCase):
+    """The gateway refuses an identity token without its detached ML-DSA-65 half
+    (`citrate_pq_sig` in the /token response, sent as `X-Citrate-PQ-Sig`)."""
+
+    FAR = 4102444800
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.auth_file = os.path.join(self.tmp.name, "memories-auth.json")
+        self.patch = mock.patch.object(C, "AUTH_FILE", self.auth_file)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def _saved(self):
+        with open(self.auth_file) as f:
+            return json.load(f)
+
+    def test_login_stores_the_signature_that_came_with_the_id_token(self):
+        tok = {"id_token": _jwt({"sub": "s1", "exp": self.FAR}), "refresh_token": "rt",
+               "citrate_pq_sig": "prot.sig-1"}
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(C._store_login(tok), 0)
+        self.assertEqual(self._saved()["pq_sig"], "prot.sig-1")
+
+    def test_login_without_a_signature_warns_and_stores_empty(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = C._store_login({"id_token": _jwt({"sub": "s1", "exp": self.FAR}),
+                                 "refresh_token": "rt"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._saved()["pq_sig"], "")
+        self.assertIn("citrate_pq_sig", err.getvalue())
+
+    def test_cached_token_is_returned_with_its_own_signature(self):
+        auth = {"sub": "s1", "id_token": "cached", "pq_sig": "prot.sig-1",
+                "id_token_exp": self.FAR, "refresh_token": "rt"}
+        with mock.patch.object(C, "_post_form") as post:
+            self.assertEqual(C._fresh_id_token(auth), ("cached", "s1", "prot.sig-1"))
+        post.assert_not_called()
+
+    def test_refresh_replaces_the_signature_together_with_the_token(self):
+        new = _jwt({"sub": "s1", "exp": self.FAR})
+        auth = {"sub": "s1", "id_token": "old", "pq_sig": "prot.sig-old",
+                "id_token_exp": 1, "refresh_token": "rt-1"}
+        resp = {"id_token": new, "refresh_token": "rt-2", "citrate_pq_sig": "prot.sig-new"}
+        with mock.patch.object(C, "_discover", return_value=("a", "https://auth.test/token")), \
+                mock.patch.object(C, "_post_form", return_value=resp):
+            self.assertEqual(C._fresh_id_token(auth), (new, "s1", "prot.sig-new"))
+        saved = self._saved()
+        self.assertEqual((saved["id_token"], saved["pq_sig"], saved["refresh_token"]),
+                         (new, "prot.sig-new", "rt-2"))
+
+    def test_a_pre_signature_login_file_is_refreshed_not_sent_unsigned(self):
+        # A credential file written before this change has a still-valid id_token
+        # and no pq_sig. Sending it would be a certain 401, so it refreshes first.
+        new = _jwt({"sub": "s1", "exp": self.FAR})
+        auth = {"sub": "s1", "id_token": "unsigned", "id_token_exp": self.FAR,
+                "refresh_token": "rt-1"}
+        resp = {"id_token": new, "citrate_pq_sig": "prot.sig-new"}
+        with mock.patch.object(C, "_discover", return_value=("a", "https://auth.test/token")), \
+                mock.patch.object(C, "_post_form", return_value=resp) as post:
+            self.assertEqual(C._fresh_id_token(auth), (new, "s1", "prot.sig-new"))
+        self.assertEqual(post.call_args[0][1]["grant_type"], "refresh_token")
+
+    def test_refresh_without_a_signature_fails_with_a_clear_message(self):
+        auth = {"sub": "s1", "id_token": "old", "pq_sig": "prot.sig-old",
+                "id_token_exp": 1, "refresh_token": "rt-1"}
+        resp = {"id_token": _jwt({"sub": "s1", "exp": self.FAR})}
+        with mock.patch.object(C, "_discover", return_value=("a", "https://auth.test/token")), \
+                mock.patch.object(C, "_post_form", return_value=resp):
+            with self.assertRaises(RuntimeError) as cm:
+                C._fresh_id_token(auth)
+        self.assertIn("citrate_pq_sig", str(cm.exception))
+
+    def _sent_headers(self, *args):
+        seen = {}
+
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"{}"
+
+        def fake_urlopen(req, timeout=None):
+            seen.update({k.lower(): v for k, v in req.header_items()})
+            return Resp()
+
+        with mock.patch.object(C.urllib.request, "urlopen", side_effect=fake_urlopen):
+            C._forward("https://gw.test/mcp/u/s1", *args)
+        return seen
+
+    def test_forward_sends_the_signature_header_next_to_the_bearer(self):
+        h = self._sent_headers("idtok", "{}", "prot.sig-1")
+        self.assertEqual(h["authorization"], "Bearer idtok")
+        self.assertEqual(h["x-citrate-pq-sig"], "prot.sig-1")
+
+    def test_forward_omits_the_header_for_a_legacy_connect_token(self):
+        self.assertNotIn("x-citrate-pq-sig", self._sent_headers("connect-token", "{}", None))
+
+    def test_legacy_env_credentials_carry_no_signature(self):
+        with mock.patch.dict(os.environ, {"MEM_CONNECT_TOKEN": "ct", "MEM_USER_SUB": "s9"}):
+            self.assertEqual(C._resolve_auth()(), ("ct", "s9", None))
+
+    def test_a_401_tells_the_person_to_sign_in_again(self):
+        self.assertIn("login", C._gateway_error_hint(401))
+        self.assertEqual(C._gateway_error_hint(500), "")
 
 
 class PluginCopy(unittest.TestCase):
