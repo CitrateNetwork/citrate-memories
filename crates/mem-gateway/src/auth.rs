@@ -543,6 +543,33 @@ mod tests {
         assert!(g.check("anything", mem_authz::Op::Read, 1500).is_ok());
     }
 
+    /// The contributor shape the `@citrate.ai` domain rule provisions: a `Member`
+    /// with `*` read+write mints a `Guided` grant, which writes (assert, propose)
+    /// but is not a reviewer; `Admin` and `OrgOwner` are.
+    #[test]
+    fn member_contributes_but_only_admin_and_owner_review() {
+        let sk = signing_key_from_seed("seed");
+        let all = || {
+            vec![Scope {
+                resource_id: "*".into(),
+                can_read: true,
+                can_write: true,
+            }]
+        };
+        let member = mint_grant(&sk, "iss", &membership(Role::Member, all()), 1000, 60_000);
+        assert_eq!(member.policy, PolicyProfile::Guided);
+        assert!(member
+            .check("repo:citrate-chain/memory", mem_authz::Op::Write, 1500)
+            .is_ok());
+        assert!(!member.policy.can_confirm());
+        for role in [Role::Admin, Role::OrgOwner] {
+            let g = mint_grant(&sk, "iss", &membership(role, vec![]), 1000, 60_000);
+            assert!(g.policy.can_confirm(), "{role:?}");
+        }
+        let ro = mint_grant(&sk, "iss", &membership(Role::ReadOnly, all()), 1000, 60_000);
+        assert!(!ro.policy.can_confirm());
+    }
+
     #[test]
     fn readonly_cannot_write() {
         let sk = signing_key_from_seed("seed");
