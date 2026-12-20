@@ -34,7 +34,7 @@ sha2 = "0.10"
 # --- server stack (only compiled with the `server` feature) ---
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync"], optional = true }
 axum = { version = "0.7", optional = true }
-jsonwebtoken = { version = "9", optional = true }
+jsonwebtoken = { version = "10", optional = true }
 # CONSUMER-VERIFIERS (owner R3.5/R6.1/R7.7): identity id_tokens are dual-signed (RS256 RSA-3072 +
 # ML-DSA-65); the gateway REQUIRES the ML-DSA-65 half (header X-Citrate-PQ-Sig) under the identity
 # key pinned in the build (src/identity_pq_pin.rs). `jws` = verify only. Rule 12 [[drift]] row
