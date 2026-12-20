@@ -1185,7 +1185,9 @@ async fn pba_l6b_002_p2_relayed_proposal_plus_self_confirm_cannot_backdate() {
 
 /// PBA-L6b-002 pass-2: the sanctioned cross-author path (a proposal confirmed by
 /// a DIFFERENT writer) still works, and stamps valid_to from the confirm clock —
-/// never the proposal's unsigned timestamp.
+/// never the proposal's unsigned timestamp. The different writer must be a
+/// reviewer (`Admin` / `OrgOwner`): a `Member` with write scope contributes
+/// (asserts, proposes) but cannot retire another principal's node.
 #[tokio::test]
 async fn pba_l6b_002_p2_distinct_confirmer_retires_at_confirm_time() {
     let store = MemoryDagStore::new(Box::new(InMemoryKv::new()));
@@ -1215,21 +1217,45 @@ async fn pba_l6b_002_p2_distinct_confirmer_retires_at_confirm_time() {
         )
         .unwrap();
     let secret = "connect-secret";
+    let reviewer = Membership {
+        sub: "dana".into(),
+        org: ORG.into(),
+        role: Role::Admin,
+        scopes: vec![],
+        parent: None,
+    };
     let app = app_with(
         store,
-        vec![member("carol", &["tenant-a"], true)],
+        vec![member("carol", &["tenant-a"], true), reviewer],
         Some(secret),
     );
-    let before = now_ms();
-    let confirm = tool_rpc(
-        "memory.confirm_edge",
-        json!({"from_prefix": mid.to_hex()[..16], "to_prefix": vid.to_hex()[..16], "kind": "supersedes"}),
-    );
+    let confirm = || {
+        tool_rpc(
+            "memory.confirm_edge",
+            json!({"from_prefix": mid.to_hex()[..16], "to_prefix": vid.to_hex()[..16], "kind": "supersedes"}),
+        )
+    };
+    // A contributor (Member with write) is refused, and nothing is retired.
     let body = byom_call(
         &app,
         "carol",
         byom_headers(secret, "carol", "read,propose"),
-        confirm,
+        confirm(),
+    )
+    .await;
+    assert!(body.contains("\"isError\":true"), "{body}");
+    assert!(body.contains("Operator or Maintainer"), "{body}");
+    assert_eq!(
+        app.store.get_node(&vid).unwrap().unwrap().status,
+        Status::Active
+    );
+    // A reviewer who is not the proposer confirms it.
+    let before = now_ms();
+    let body = byom_call(
+        &app,
+        "dana",
+        byom_headers(secret, "dana", "read,propose"),
+        confirm(),
     )
     .await;
     assert!(body.contains("\"isError\":false"), "{body}");

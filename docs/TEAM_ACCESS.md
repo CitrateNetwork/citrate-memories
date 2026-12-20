@@ -23,9 +23,11 @@ There are two layers, and both are keyed off the same login:
 
 ## Every Citrate employee: the `@citrate.ai` domain rule
 
-Owner decision (2026-12-08): **every verified `@citrate.ai` email gets read access
-to all repos**, with no per-person step. The live allowlist carries one top-level
-`domains` rule next to `members`:
+Owner decision (2026-12-08, widened 2026-12-19): **a verified `@citrate.ai` email
+is the whole qualification to read and to contribute**, with no per-person step.
+Contribute means assert and propose; promoting someone else's proposal to
+load-bearing stays with reviewers (see Roles). The live allowlist carries one
+top-level `domains` rule next to `members`:
 
 ```json
 {
@@ -33,8 +35,8 @@ to all repos**, with no per-person step. The live allowlist carries one top-leve
   "domains": [
     {
       "domain": "citrate.ai",
-      "role": "ReadOnly",
-      "scopes": [ { "resource_id": "*", "can_read": true } ]
+      "role": "Member",
+      "scopes": [ { "resource_id": "*", "can_read": true, "can_write": true } ]
     }
   ]
 }
@@ -89,9 +91,21 @@ sudo journalctl -u mem-gateway -f | grep JIT-provisioned   # watch for their sub
 
 | Role | Grants |
 | --- | --- |
-| `OrgOwner` | Implicit `*` read+write over the whole org (no `scopes` needed). |
-| `Member` | Exactly the `scopes` you list (read and/or write per resource). |
+| `OrgOwner` | Implicit `*` read+write over the whole org (no `scopes` needed). Reviewer. |
+| `Admin` | Implicit `*` read+write; manages memberships. Reviewer. |
+| `Member` | Exactly the `scopes` you list (read and/or write per resource). Contributor. |
 | `ReadOnly` | The `scopes` you list, with **write forced off** — read-only. |
+
+**Contributor vs reviewer.** Write scope lets a person or their agent add to the
+graph: `memory.assert` (a signed, attributed, append-only assertion),
+`memory.propose_edge` (an edge that starts quarantined and is shown as
+"(proposed)"), and `memory.merge_diff`. `memory.confirm_edge`, which makes a
+proposal load-bearing and for a `supersedes` edge retires the target node, needs
+a reviewer (`Admin` or `OrgOwner`). One exception: the author of an edge's target
+node may confirm an edge onto their own node, so a contributor can retire their
+own earlier claim. The existing second-party rule for `supersedes` / `refutes` /
+`contradicts` on another principal's node still applies to reviewers. Give
+someone `Admin` when they should review; that role also manages memberships.
 
 `resource_id` is a repo tenant (e.g. `citrate-chain`) or `*` for all federation
 knowledge. Give consumers `ReadOnly` + `{ "*": read }`. Grant `can_write`

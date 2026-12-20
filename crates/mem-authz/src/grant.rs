@@ -48,6 +48,15 @@ pub enum PolicyProfile {
     Maintainer,
 }
 
+impl PolicyProfile {
+    /// Whether a grant at this policy may promote a quarantined proposal to a
+    /// load-bearing edge (`memory.confirm_edge`). `Guided` contributes (asserts,
+    /// proposes) under its write scopes but does not review; `ReadOnly` does neither.
+    pub fn can_confirm(self) -> bool {
+        matches!(self, PolicyProfile::Operator | PolicyProfile::Maintainer)
+    }
+}
+
 /// One hop in a delegation chain (human → supervisor → worker). Minimal in v1:
 /// records who delegated and when, so a revocation cascade can be reconstructed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

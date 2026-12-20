@@ -361,6 +361,35 @@ impl<'a> MemoryMcpServer<'a> {
         }
     }
 
+    /// Promoting a proposal to load-bearing is a reviewer's act, not a contributor's:
+    /// on top of write scope on both endpoint tenants (checked by the caller), the
+    /// grant's policy must be `Operator` or `Maintainer`. A `Guided` grant (the
+    /// gateway's `Member`) can assert and propose; its proposals wait in quarantine.
+    /// The caller skips this check for the author of the edge's target node, who may
+    /// always accept an edge onto their own node (for example retiring their own claim).
+    /// A per-request attenuation can only narrow, so it must permit confirming too.
+    /// The refusal is audited; one that cannot be audited is still a refusal.
+    fn authorize_confirm(&mut self, repos: &BTreeSet<String>, detail: &str) -> Result<(), Value> {
+        let allowed = self.grant.policy.can_confirm()
+            && self.req_grant.as_ref().is_none_or(|g| g.policy.can_confirm());
+        if allowed {
+            return Ok(());
+        }
+        let reason = "confirming an edge onto a node you did not author needs an Operator or Maintainer grant; this grant can assert and propose, and its proposals wait for a reviewer";
+        let resource = repos.iter().map(|r| format!("repo:{r}/memory")).collect::<Vec<_>>().join(",");
+        let audited = match self.audit.lock() {
+            Ok(mut audit) => audit
+                .append(MemoryEvent::Denied, self.grant.recipient.clone(), resource, format!("{detail}: {reason}"), now_ms())
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(_) => Err("audit chain lock poisoned".to_string()),
+        };
+        Err(tool_error(match audited {
+            Ok(()) => format!("authorization denied: {reason}"),
+            Err(e) => format!("authorization denied: {reason} (and the denial could not be audited: {e})"),
+        }))
+    }
+
     fn authorize_read(&mut self, repo: &str, detail: &str) -> Result<(), Value> {
         self.authorize(Op::Read, repo, detail)
     }
@@ -770,6 +799,15 @@ impl<'a> MemoryMcpServer<'a> {
         let repos: BTreeSet<String> = [from_node.repo.clone(), to_node.repo.clone()].into();
         for r in &repos {
             if let Err(deny) = self.authorize(Op::Write, r, &format!("memory.confirm_edge {kind_str}")) {
+                return Ok(deny);
+            }
+        }
+        let caller_is_target_author = self
+            .asserter
+            .as_ref()
+            .is_some_and(|a| a.pubkey_hex() == to_node.author);
+        if !caller_is_target_author {
+            if let Err(deny) = self.authorize_confirm(&repos, &format!("memory.confirm_edge {kind_str}")) {
                 return Ok(deny);
             }
         }
@@ -1574,7 +1612,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "memory.confirm_edge",
-            "description": "Promote a quarantined edge proposal to load-bearing. A confirmed supersedes edge applies the status transition (cycle-guarded). Requires write scope on both endpoint tenants.",
+            "description": "Promote a quarantined edge proposal to load-bearing. A confirmed supersedes edge applies the status transition (cycle-guarded). Requires write scope on both endpoint tenants, and a reviewer grant (Operator or Maintainer) unless you authored the edge's target node; contributor grants propose and wait for a reviewer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2264,6 +2302,8 @@ mod tests {
     fn write_grant() -> CapabilityGrant {
         let mut g = grant();
         g.allowed_resources[0].can_write = true;
+        // A reviewer: may confirm, so the second-party rules below are what is tested.
+        g.policy = PolicyProfile::Maintainer;
         g.sign_with(&SigningKey::from_bytes(&[3u8; 32]));
         g
     }
@@ -2479,6 +2519,10 @@ mod tests {
             ResourceScope { resource_id: "repo:citrate-chain/memory".into(), can_read: true, can_write: write },
             ResourceScope { resource_id: "repo:citrate-identity/memory".into(), can_read: true, can_write: write },
         ];
+        // A writer in these tests is a reviewer (may confirm) unless a test narrows it.
+        if write {
+            g.policy = PolicyProfile::Maintainer;
+        }
         g.sign_with(&SigningKey::from_bytes(&[3u8; 32]));
         g
     }
@@ -2623,6 +2667,86 @@ mod tests {
     }
 
     /// WP-4.1 over MCP: propose (quarantined, marked) → confirm (load-bearing).
+    /// A contributor grant (write scope, `Guided` policy: what the gateway mints for a
+    /// `Member`) can assert and propose but cannot promote a proposal to load-bearing;
+    /// the refusal is audited. An `Operator` grant with the same scopes can.
+    #[test]
+    fn contributor_can_propose_but_only_an_operator_confirms() {
+        let s = store();
+        let nodes = s.all_nodes().unwrap();
+        let chain = nodes.iter().find(|n| n.repo == "citrate-chain").unwrap().clone();
+        let ident = nodes.iter().find(|n| n.repo == "citrate-identity").unwrap().clone();
+        let args = json!({
+            "from_prefix": chain.compute_id().to_hex()[..12].to_string(),
+            "to_prefix": ident.compute_id().to_hex()[..12].to_string(),
+            "kind": "analogous_to", "evidence": "same shape"});
+        let with_policy = |policy: PolicyProfile| {
+            let mut g = grant_both(true);
+            g.policy = policy;
+            g.sign_with(&SigningKey::from_bytes(&[3u8; 32]));
+            g
+        };
+
+        let mut contributor = MemoryMcpServer::new_with_asserter(&s, with_policy(PolicyProfile::Guided), asserter());
+        let r = call_json(&mut contributor, "memory.propose_edge", args.clone());
+        assert_eq!(r["isError"], false, "a contributor may propose: {r}");
+        let r = call_json(
+            &mut contributor,
+            "memory.assert",
+            json!({"repo": "citrate-chain", "kind": "rationale", "content": "contributors can assert"}),
+        );
+        assert_eq!(r["isError"], false, "a contributor may assert: {r}");
+
+        let r = call_json(&mut contributor, "memory.confirm_edge", args.clone());
+        assert_eq!(r["isError"], true, "a contributor may not confirm: {r}");
+        assert!(text_of(&r).contains("Operator"), "the refusal says what is needed: {r}");
+        assert!(s.out_edges(&chain.compute_id()).unwrap()[0].quarantined, "still a proposal");
+        let audit = contributor.audit.lock().unwrap();
+        let last = audit.records().last().unwrap();
+        assert_eq!(last.event, MemoryEvent::Denied);
+        assert!(last.detail.contains("memory.confirm_edge"), "{}", last.detail);
+        drop(audit);
+
+        let mut operator = MemoryMcpServer::new_with_asserter(&s, with_policy(PolicyProfile::Operator), asserter());
+        let r = call_json(&mut operator, "memory.confirm_edge", args);
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(!s.out_edges(&chain.compute_id()).unwrap()[0].quarantined, "now load-bearing");
+    }
+
+    /// A contributor may still accept an edge onto a node they authored (here:
+    /// retiring their own earlier claim), but not onto anyone else's.
+    #[test]
+    fn contributor_confirms_an_edge_onto_their_own_node_only() {
+        let s = store();
+        let me = asserter();
+        let other = Asserter::new(SigningKey::from_bytes(&[21u8; 32]));
+        let old = s.put_node(&me.assert_node("citrate-chain", NodeKind::Adr, "my first take", 1_000)).unwrap();
+        let newer = s.put_node(&me.assert_node("citrate-chain", NodeKind::Adr, "my better take", 2_000)).unwrap();
+        let theirs = s.put_node(&other.assert_node("citrate-chain", NodeKind::Adr, "their take", 1_500)).unwrap();
+        let mut g = write_grant();
+        g.policy = PolicyProfile::Guided;
+        g.sign_with(&SigningKey::from_bytes(&[3u8; 32]));
+        let mut srv = MemoryMcpServer::new_with_asserter(&s, g, me);
+        let from = newer.to_hex()[..16].to_string();
+        let edge = |to: String| json!({"from_prefix": from, "to_prefix": to, "kind": "supersedes", "evidence": "revised"});
+        let (old, theirs) = (old.to_hex()[..16].to_string(), theirs.to_hex()[..16].to_string());
+        for to in [&old, &theirs] {
+            let r = call_json(&mut srv, "memory.propose_edge", edge(to.clone()));
+            assert_eq!(r["isError"], false, "{r}");
+        }
+        let r = call_json(&mut srv, "memory.confirm_edge", edge(old));
+        assert_eq!(r["isError"], false, "own node: {r}");
+        let r = call_json(&mut srv, "memory.confirm_edge", edge(theirs));
+        assert_eq!(r["isError"], true, "someone else's node: {r}");
+        assert!(text_of(&r).contains("Operator"), "{r}");
+    }
+
+    #[test]
+    fn only_operator_and_maintainer_policies_confirm() {
+        assert!(PolicyProfile::Operator.can_confirm() && PolicyProfile::Maintainer.can_confirm());
+        assert!(!PolicyProfile::Guided.can_confirm() && !PolicyProfile::ReadOnly.can_confirm());
+    }
+
     #[test]
     fn propose_then_confirm_edge_over_mcp() {
         let s = store();
