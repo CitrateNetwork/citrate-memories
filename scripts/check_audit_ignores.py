@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from datetime import date
 from pathlib import Path
 
@@ -29,12 +30,18 @@ AUDIT_TOML = ROOT / ".cargo" / "audit.toml"
 
 
 def parse(text: str) -> tuple[list[str], date | None]:
-    """Ignored advisory ids (from the ignore list only) and the EXPIRES date."""
-    ids: list[str] = []
-    m = re.search(r"^ignore\s*=\s*\[(.*?)^\]", text, re.S | re.M)
-    if m:
-        body = "\n".join(line.split("#", 1)[0] for line in m[1].splitlines())
-        ids = re.findall(r'"(RUSTSEC-\d{4}-\d{4})"', body)
+    """Ignored advisory ids (parsed as TOML, matching cargo-audit) and the EXPIRES date."""
+    doc = tomllib.loads(text)
+    advisories = doc.get("advisories")
+    if advisories is None:
+        raw_ignore = []
+    elif not isinstance(advisories, dict):
+        raise ValueError("[advisories] in .cargo/audit.toml must be a TOML table")
+    else:
+        raw_ignore = advisories.get("ignore", [])
+    if not isinstance(raw_ignore, list) or not all(isinstance(item, str) for item in raw_ignore):
+        raise ValueError("advisories.ignore in .cargo/audit.toml must be a list of strings")
+    ids = list(raw_ignore)
     e = re.search(r"^#\s*EXPIRES:\s*(\d{4})-(\d{2})-(\d{2})", text, re.M)
     expiry = date(int(e[1]), int(e[2]), int(e[3])) if e else None
     return ids, expiry
@@ -42,7 +49,10 @@ def parse(text: str) -> tuple[list[str], date | None]:
 
 def evaluate(text: str, reported: set[str], today: date) -> list[str]:
     """Every reason the ignore file is not honest. Empty means ok."""
-    ignored, expiry = parse(text)
+    try:
+        ignored, expiry = parse(text)
+    except (tomllib.TOMLDecodeError, ValueError) as exc:
+        return [f"invalid .cargo/audit.toml: {exc}"]
     if not ignored:
         return []
     problems = []
@@ -84,6 +94,32 @@ def self_test() -> int:
         ("expiry only in prose", good.replace("# EXPIRES:", "# was EXPIRES:"),
          {"RUSTSEC-2026-0367"}, day, True),
         ("no ignores", "[advisories]\nignore = [\n]\n", set(), day, False),
+        ("single-line ignore without expiry",
+         '[advisories]\nignore = ["RUSTSEC-2026-0367"]\n', {"RUSTSEC-2026-0367"}, day, True),
+        ("single-line ignore expired",
+         '# EXPIRES: 2026-11-09\n[advisories]\nignore = ["RUSTSEC-2026-0367"]\n',
+         {"RUSTSEC-2026-0367"}, date(2026, 11, 10), True),
+        ("single-line ignore valid",
+         '# EXPIRES: 2026-11-09\n[advisories]\nignore = ["RUSTSEC-2026-0367"]\n',
+         {"RUSTSEC-2026-0367"}, day, False),
+        ("indented closing bracket without expiry",
+         '[advisories]\nignore = [\n    "RUSTSEC-2026-0367",\n  ]\n',
+         {"RUSTSEC-2026-0367"}, day, True),
+        ("single-quoted id without expiry",
+         "[advisories]\nignore = [\n    'RUSTSEC-2026-0367',\n]\n",
+         {"RUSTSEC-2026-0367"}, day, True),
+        ("non-RUSTSEC GHSA id without expiry",
+         '[advisories]\nignore = [\n    "GHSA-1234-5678-90ab",\n]\n',
+         {"GHSA-1234-5678-90ab"}, day, True),
+        ("non-RUSTSEC GHSA id stale",
+         '# EXPIRES: 2026-11-09\n[advisories]\nignore = ["GHSA-1234-5678-90ab"]\n',
+         set(), day, True),
+        ("dotted key ignore without expiry",
+         'advisories.ignore = ["RUSTSEC-2026-0367"]\n',
+         {"RUSTSEC-2026-0367"}, day, True),
+        ("invalid TOML fails closed",
+         '[advisories\nignore = ["RUSTSEC-2026-0367"]\n',
+         {"RUSTSEC-2026-0367"}, day, True),
     ]
     ok = True
     for name, text, reported, today, should_fail in cases:
