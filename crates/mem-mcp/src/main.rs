@@ -131,15 +131,17 @@ fn daemon_identity() -> Result<SigningKey, String> {
             h.update(IDENTITY_LABEL);
             h.update(&(raw.len() as u64).to_le_bytes());
             h.update(&raw);
-            Ok(SigningKey::from_bytes(h.finalize().as_bytes()))
+            let derived = zeroize::Zeroizing::new(*h.finalize().as_bytes());
+            Ok(SigningKey::from_bytes(&derived))
         }
         None => {
             eprintln!(
-                "mem-mcp: {STORE_KEY_FILE_ENV} unset — using an ephemeral daemon identity \
-                 (reads unaffected; authored writes get a per-process author)"
+                "mem-mcp: neither {STORE_KEY_FILE_ENV} nor a valid {STORE_KEY_ENV} is set — \
+                 using an ephemeral daemon identity (reads unaffected; authored writes get a \
+                 per-process author)"
             );
-            let mut seed = [0u8; 32];
-            getrandom::getrandom(&mut seed)
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::getrandom(&mut *seed)
                 .map_err(|e| format!("OS randomness unavailable: {e}"))?;
             Ok(SigningKey::from_bytes(&seed))
         }
