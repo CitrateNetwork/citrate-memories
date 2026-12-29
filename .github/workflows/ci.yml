@@ -13,9 +13,14 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   test-and-lint:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -58,6 +63,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 60
     env:
       # bge-base-en-v1.5.tar.gz on CitrateNetwork/citrate-core `runtime-deps`
@@ -118,6 +125,8 @@ jobs:
     # vuln hard-blocks the merge while the accepted transformer-stack warnings do
     # not perpetually redden CI.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -140,6 +149,8 @@ jobs:
     # broken safety invariant hard-blocks the merge (it caught the SupersededDag
     # reachability bug on 2026-06-11). Complements the soft trailer nudge.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Temurin JRE
