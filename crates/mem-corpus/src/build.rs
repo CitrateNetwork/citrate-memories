@@ -317,12 +317,6 @@ fn build_source(
             ),
         ));
     }
-    let commit = if pinned == "git" {
-        resolve_git(&root, &source.include)
-    } else {
-        pinned
-    };
-
     let mut files = Vec::new();
     let mut skipped = Vec::new();
     match source.kind {
@@ -346,6 +340,12 @@ fn build_source(
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    let commit = if pinned == "git" {
+        let read_paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        resolve_git(&root, &source.include, &read_paths)
+    } else {
+        pinned
+    };
     // A docs source that yields nothing (an empty or uninitialised checkout) is
     // not "shipped with 0 files". A skills source may legitimately ship nothing
     // when the lock excludes every skill; its skipped list says so.
@@ -384,14 +384,17 @@ fn build_source(
 }
 
 /// `HEAD` of the work tree holding `root`, suffixed `-dirty` when anything the
-/// source reads differs from `HEAD` (including untracked files). `"unpinned"` if
-/// `root` is not in a git work tree.
+/// source reads differs from `HEAD` (including untracked or ignored files).
+/// Returns `"unpinned"` if `root` is not in a git work tree or if none of the
+/// files read from `root` are tracked in that work tree (for example, an
+/// ignored plain directory sitting inside an enclosing repository, issue #21).
 ///
-/// The dirty check covers exactly what the source reads: its `include` list when
-/// it has one, else the whole `root`. A source that reads one file from a
-/// metarepo root (`agentile` reads `AGENTILE.md`) is then not marked dirty by
-/// untracked child checkouts beside that file, which it never reads.
-fn resolve_git(root: &Path, include: &[String]) -> String {
+/// The dirty check covers exactly what the source reads: its `read_files` when
+/// any were collected, else its `include` list, else the whole `root`. A source
+/// that reads one file from a metarepo root (`agentile` reads `AGENTILE.md`) is
+/// then not marked dirty by untracked child checkouts beside that file, which
+/// it never reads.
+fn resolve_git(root: &Path, include: &[String], read_files: &[&str]) -> String {
     let head = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -404,19 +407,55 @@ fn resolve_git(root: &Path, include: &[String]) -> String {
         return "unpinned".into();
     }
     let sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
-    let mut status = Command::new("git");
-    status
+
+    let pathspecs: Vec<String> = if !read_files.is_empty() {
+        read_files.iter().map(|f| format!(":(literal){f}")).collect()
+    } else if !include.is_empty() {
+        include.iter().map(|f| format!(":(literal){f}")).collect()
+    } else {
+        vec![".".to_string()]
+    };
+
+    // At least one checked path must be tracked by the enclosing git work tree;
+    // otherwise the source is an untracked/ignored plain directory and cannot be
+    // reproduced from HEAD (#21).
+    let tracked = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["status", "--porcelain", "--"]);
-    if include.is_empty() {
-        status.arg(".");
-    } else {
-        // Literal pathspecs: an included name is a file, never a glob.
-        for f in include {
-            status.arg(format!(":(literal){f}"));
-        }
+        .args(["ls-files", "-z", "--"])
+        .args(&pathspecs)
+        .output();
+    let Ok(tracked) = tracked else {
+        return "unpinned".into();
+    };
+    if !tracked.status.success() || tracked.stdout.is_empty() {
+        return "unpinned".into();
     }
+
+    // Every read file must be tracked (an ignored or untracked file read alongside
+    // tracked files cannot be reproduced from HEAD).
+    let all_tracked = if !read_files.is_empty() {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--error-unmatch", "--"])
+            .args(&pathspecs)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    if !all_tracked {
+        return format!("{sha}-dirty");
+    }
+
+    let mut status = Command::new("git");
+    status.arg("-C").arg(root).args(["status", "--porcelain"]);
+    if !read_files.is_empty() || !include.is_empty() {
+        status.arg("--ignored=matching");
+    }
+    status.arg("--").args(&pathspecs);
     let dirty = status
         .output()
         .map(|o| !o.status.success() || !o.stdout.is_empty())

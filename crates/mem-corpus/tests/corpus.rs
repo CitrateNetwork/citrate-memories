@@ -1113,3 +1113,73 @@ fn root_source_without_include_still_sees_untracked_files() {
     let spec = metarepo_spec().replace("include = [\"AGENTILE.md\"]\n", "extensions = [\"md\"]\n");
     assert_eq!(agentile_commit(&spec, dir.path()), format!("{head}-dirty"));
 }
+
+#[test]
+fn ignored_untracked_source_dir_inside_repo_records_unpinned() {
+    let (dir, _head) = metarepo();
+    // Ignore a plain source directory via .gitignore and commit .gitignore so the
+    // enclosing repository itself is completely clean.
+    std::fs::write(dir.path().join(".gitignore"), "ignored-src/\n").unwrap();
+    git(dir.path(), &["add", ".gitignore"]);
+    git(dir.path(), &["commit", "-q", "-m", "ignore plain dir"]);
+
+    std::fs::create_dir_all(dir.path().join("ignored-src")).unwrap();
+    std::fs::write(
+        dir.path().join("ignored-src/guide.md"),
+        "# Ignored\n\nNot tracked in enclosing repo.\n",
+    )
+    .unwrap();
+
+    let spec = "version = 1\nname = \"git-provenance\"\nmax_chunk_chars = 400\n\n[[source]]\nid = \"agentile\"\ntenant = \"methodology\"\nkind = \"docs\"\nroot = \"ignored-src\"\nupstream = \"u\"\nlicense = \"MIT\"\nlicence_cleared = true\ncommit = \"git\"\nextensions = [\"md\"]\n";
+    assert_eq!(
+        agentile_commit(spec, dir.path()),
+        "unpinned",
+        "ignored untracked directory must not inherit enclosing repo HEAD as a clean pin"
+    );
+
+    // Same for .git/info/exclude (local-only exclude, the 2026-10-06 repro).
+    std::fs::write(
+        dir.path().join(".git/info/exclude"),
+        "local-excluded/\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("local-excluded")).unwrap();
+    std::fs::write(
+        dir.path().join("local-excluded/guide.md"),
+        "# Local\n\nExcluded locally.\n",
+    )
+    .unwrap();
+    let local_spec = spec.replace("root = \"ignored-src\"", "root = \"local-excluded\"");
+    assert_eq!(
+        agentile_commit(&local_spec, dir.path()),
+        "unpinned",
+        "locally excluded untracked directory must record unpinned"
+    );
+}
+
+#[test]
+fn tracked_source_dir_with_ignored_read_file_is_dirty() {
+    let (dir, _head) = metarepo();
+    std::fs::create_dir_all(dir.path().join("docs-sub")).unwrap();
+    std::fs::write(
+        dir.path().join("docs-sub/tracked.md"),
+        "# Tracked\n\nCommitted.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "docs-sub/local.md\n").unwrap();
+    git(dir.path(), &["add", "docs-sub/tracked.md", ".gitignore"]);
+    git(dir.path(), &["commit", "-q", "-m", "add tracked doc"]);
+    let head = git(dir.path(), &["rev-parse", "HEAD"]);
+
+    let spec = "version = 1\nname = \"git-provenance\"\nmax_chunk_chars = 400\n\n[[source]]\nid = \"agentile\"\ntenant = \"methodology\"\nkind = \"docs\"\nroot = \"docs-sub\"\nupstream = \"u\"\nlicense = \"MIT\"\nlicence_cleared = true\ncommit = \"git\"\nextensions = [\"md\"]\n";
+    // Clean when only the tracked file exists.
+    assert_eq!(agentile_commit(spec, dir.path()), head);
+
+    // Adding an ignored file that the corpus build reads must mark the pin dirty.
+    std::fs::write(
+        dir.path().join("docs-sub/local.md"),
+        "# Local\n\nIgnored but read.\n",
+    )
+    .unwrap();
+    assert_eq!(agentile_commit(spec, dir.path()), format!("{head}-dirty"));
+}
