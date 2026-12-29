@@ -1237,6 +1237,7 @@ pub mod endpoint {
 /// file is named.
 pub mod store_key {
     use std::path::Path;
+    use zeroize::Zeroizing;
 
     /// Env var naming the owner-only file that holds the store key (hex).
     pub const STORE_KEY_FILE_ENV: &str = "CITRATE_MEM_STORE_KEY_FILE";
@@ -1251,7 +1252,7 @@ pub mod store_key {
     pub fn read_store_key(
         file: Option<&Path>,
         inline: Option<&str>,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         let Some(path) = file else {
             return Ok(inline.and_then(decode));
         };
@@ -1267,15 +1268,16 @@ pub mod store_key {
     /// The store key length citrate-core writes (`STORE_KEY_LEN`).
     pub const KEY_LEN: usize = 32;
 
-    fn decode(hex_key: &str) -> Option<Vec<u8>> {
-        let raw = hex::decode(hex_key.trim()).ok()?;
+    fn decode(hex_key: &str) -> Option<Zeroizing<Vec<u8>>> {
+        let raw = Zeroizing::new(hex::decode(hex_key.trim()).ok()?);
         (raw.len() == KEY_LEN).then_some(raw)
     }
 
-    /// Read the key file, refusing anything but a regular file (a symbolic link is not followed)
-    /// that, on Unix, belongs to this user and is closed to group and others. The checks run on
-    /// the opened file itself, so the path cannot be swapped between the check and the read.
-    fn read_owner_only(path: &Path) -> Result<String, String> {
+    /// Read the key file, refusing anything but a regular file (a symbolic link is not followed,
+    /// and a FIFO does not block open) that, on Unix, belongs to this user and is closed to group
+    /// and others. The checks run on the opened file itself, so the path cannot be swapped between
+    /// the check and the read.
+    fn read_owner_only(path: &Path) -> Result<Zeroizing<String>, String> {
         use std::io::Read as _;
         let shown = path.display();
         let mut opts = std::fs::OpenOptions::new();
@@ -1283,7 +1285,9 @@ pub mod store_key {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            // O_NONBLOCK ensures opening a FIFO fails the regular-file check below
+            // immediately instead of blocking startup waiting for a writer (#29).
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         #[cfg(not(unix))]
         if std::fs::symlink_metadata(path)
@@ -1313,7 +1317,7 @@ pub mod store_key {
                 return Err(format!("the store key file {shown} is readable by other users"));
             }
         }
-        let mut text = String::new();
+        let mut text = Zeroizing::new(String::new());
         f.take(4096)
             .read_to_string(&mut text)
             .map_err(|e| format!("cannot read the store key file {shown}: {e}"))?;
@@ -1373,7 +1377,53 @@ pub mod store_key {
                 "a directory was read"
             );
             // The owner-only regular file itself is still accepted.
-            assert_eq!(read_store_key(Some(&real), None), Ok(Some(vec![0xab; 32])));
+            assert_eq!(
+                read_store_key(Some(&real), None),
+                Ok(Some(Zeroizing::new(vec![0xab; 32])))
+            );
+        }
+
+        /// Issue #29: a FIFO at the key path must be refused immediately instead of
+        /// blocking startup waiting for a writer.
+        #[cfg(unix)]
+        #[test]
+        fn a_key_path_that_is_a_fifo_is_refused_without_blocking() {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let dir = std::env::temp_dir()
+                .join(format!("mem-mcp-store-key-fifo-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let fifo = dir.join("mem-store.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr path");
+            // SAFETY: c_path is a valid NUL-terminated path and mode 0o600 is owner-only.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
+
+            let (tx, rx) = mpsc::channel();
+            let fifo_clone = fifo.clone();
+            let handle = std::thread::spawn(move || {
+                let res = read_store_key(Some(&fifo_clone), None);
+                let _ = tx.send(res);
+            });
+
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(res) => {
+                    let _ = handle.join();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    assert!(res.is_err(), "FIFO must be refused, got {res:?}");
+                }
+                Err(_) => {
+                    // Unblock the hung reader by opening the write end briefly so the
+                    // test binary exits cleanly before failing the assertion.
+                    let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+                    let _ = handle.join();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    panic!("read_store_key blocked on a FIFO at the key path");
+                }
+            }
         }
 
         /// The key is exactly 32 bytes (what citrate-core writes); any other length is refused
@@ -1397,10 +1447,16 @@ pub mod store_key {
         #[test]
         fn the_key_is_read_from_the_named_file() {
             let path = key_file("file", &"ab".repeat(32));
-            assert_eq!(read_store_key(Some(&path), None), Ok(Some(vec![0xab; 32])));
+            assert_eq!(
+                read_store_key(Some(&path), None),
+                Ok(Some(Zeroizing::new(vec![0xab; 32])))
+            );
             // A trailing newline (an editor, `echo`) is tolerated.
             let path = key_file("newline", &format!("{}\n", "cd".repeat(32)));
-            assert_eq!(read_store_key(Some(&path), None), Ok(Some(vec![0xcd; 32])));
+            assert_eq!(
+                read_store_key(Some(&path), None),
+                Ok(Some(Zeroizing::new(vec![0xcd; 32])))
+            );
         }
 
         #[test]
@@ -1409,7 +1465,7 @@ pub mod store_key {
             let inline = "02".repeat(32);
             assert_eq!(
                 read_store_key(Some(&path), Some(&inline)),
-                Ok(Some(vec![0x01; 32]))
+                Ok(Some(Zeroizing::new(vec![0x01; 32])))
             );
         }
 
@@ -1427,7 +1483,7 @@ pub mod store_key {
         fn the_inline_key_is_still_read_when_no_file_is_named() {
             assert_eq!(
                 read_store_key(None, Some(&"ef".repeat(32))),
-                Ok(Some(vec![0xef; 32]))
+                Ok(Some(Zeroizing::new(vec![0xef; 32])))
             );
             assert_eq!(read_store_key(None, Some("zz")), Ok(None));
             assert_eq!(read_store_key(None, None), Ok(None));
